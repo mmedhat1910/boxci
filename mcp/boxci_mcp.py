@@ -2,7 +2,8 @@
 
 Env: BOXCI_URL (default http://localhost:8080), BOXCI_TOKEN (read-only by default;
 use an `operate` token to run tasks/scale, `admin` to set secrets).
-Run: `boxci-mcp` (stdio) or `boxci-mcp --http --port 8090`.
+Run: `boxci-mcp` (stdio only: an unauthenticated HTTP endpoint would hand the
+token's rights to any local process or web page that can reach it).
 """
 
 import os
@@ -99,11 +100,7 @@ def get_metrics() -> dict:
 def main():
     if not TOKEN:
         sys.exit("BOXCI_TOKEN is required (create one in the dashboard → Tokens)")
-    if "--http" in sys.argv:
-        port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8090
-        mcp.run(transport="http", host="127.0.0.1", port=port)
-    else:
-        mcp.run()
+    mcp.run()
 
 
 if __name__ == "__main__":

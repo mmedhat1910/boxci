@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -72,8 +73,11 @@ func (a *Agent) Run() {
 }
 
 func (a *Agent) runRunner(it WorkItem) {
+	// One cache dir per repo, so a job in one repo can't poison another repo's cache.
+	cache := filepath.Join(a.CacheDir, safeName(it.Repo))
+	os.MkdirAll(cache, 0o755)
 	args := []string{"run", "--rm", "--name", "boxci-runner-" + it.ID, "--label", "boxci=runner",
-		"-v", a.CacheDir + ":/opt/boxci-cache", "-e", "BOXCI_CACHE=/opt/boxci-cache"}
+		"-v", cache + ":/opt/boxci-cache", "-e", "BOXCI_CACHE=/opt/boxci-cache"}
 	if it.CPUs != "" {
 		args = append(args, "--cpus", it.CPUs)
 	}
@@ -87,6 +91,19 @@ func (a *Agent) runRunner(it WorkItem) {
 		log.Printf("agent: runner %s exited: %v\n%s", it.ID, err, tail(string(out), 2000))
 	}
 	a.call("POST", "/api/agent/work/"+it.ID+"/done", nil, nil)
+}
+
+func safeName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '_'
+	}, s)
+	if s == "" || s == "." || s == ".." {
+		return "_unknown"
+	}
+	return s
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

@@ -522,6 +522,7 @@ type WorkItem struct {
 	ID   string `json:"id"`
 	// runner
 	Image     string `json:"image,omitempty"`
+	Repo      string `json:"repo,omitempty"` // cache is scoped per repo
 	CPUs      string `json:"cpus,omitempty"`
 	Memory    string `json:"memory,omitempty"`
 	JITConfig string `json:"jitconfig,omitempty"`
@@ -589,7 +590,7 @@ func (s *Server) buildWork(wid, kind, ref, pool string) (*WorkItem, error) {
 		if err != nil {
 			return nil, fmt.Errorf("jit config for %s: %w", repo, err)
 		}
-		return &WorkItem{Kind: kind, ID: wid, Image: image, CPUs: cpus, Memory: memory, JITConfig: jit}, nil
+		return &WorkItem{Kind: kind, ID: wid, Image: image, Repo: repo, CPUs: cpus, Memory: memory, JITConfig: jit}, nil
 	}
 	var task, script, secJSON, host, keyName string
 	err := s.db.QueryRow(`SELECT r.task, t.script, t.secrets, g.host, g.ssh_key FROM runs r

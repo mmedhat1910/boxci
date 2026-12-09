@@ -20,7 +20,7 @@ Open the URL, log in with the admin token, then:
 5. **Tasks** → script + target + secret names. Run from the dashboard, MCP, or a workflow:
 
 ```yaml
-- uses: your-org/boxci/deploy@main        # deploy/action.yml in this repo
+- uses: mmedhat1910/boxci/deploy@main        # deploy/action.yml in this repo
   with: { task: deploy-web, url: ${{ vars.BOXCI_URL }}, token: ${{ secrets.BOXCI_TOKEN }} }
 ```
 
@@ -54,6 +54,7 @@ Agent ↔ control plane over HTTP even on one box · `org_id` on every table · 
 
 ## Not in this version
 
-- Cache server: runners only get a shared host dir at `/opt/boxci-cache` (`$BOXCI_CACHE`); the `actions/cache` protocol isn't implemented.
+- Cache server: runners only get a per-repo host dir at `/opt/boxci-cache` (`$BOXCI_CACHE`); the `actions/cache` protocol isn't implemented. Jobs from fork PRs in the same repo share it, so don't run untrusted forks on boxci pools.
+- MCP over HTTP: stdio only for now (HTTP needs its own auth first).
 - Built-in tunnel (use `--poll`), VM isolation, multi-host scheduling beyond "any agent claims work", rollbacks, GPU pools.
 - If an agent dies mid-run, its work is marked lost on server restart (built-in agent only).

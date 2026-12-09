@@ -1,4 +1,4 @@
-module github.com/boxci/boxci
+module github.com/mmedhat1910/boxci
 
 go 1.27.1
 
