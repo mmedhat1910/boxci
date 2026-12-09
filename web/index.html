@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>boxci</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --mut:#78716c; --line:#e7e5e4; --card:#fff; --acc:#2563eb; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#e7e5e4; --mut:#a8a29e; --line:#292524; --card:#1c1917; --acc:#60a5fa; --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:16px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header b { font-size:16px; margin-right:8px; }
+  nav a { color:var(--mut); text-decoration:none; margin-right:12px; cursor:pointer; }
+  nav a.on { color:var(--fg); font-weight:600; }
+  main { padding:16px; max-width:1100px; margin:0 auto; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); margin-bottom:16px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; font-size:13px; }
+  th { color:var(--mut); font-weight:500; }
+  form { background:var(--card); border:1px solid var(--line); padding:12px; margin-bottom:16px; display:flex; gap:8px; flex-wrap:wrap; align-items:end; }
+  label { display:flex; flex-direction:column; font-size:12px; color:var(--mut); gap:2px; }
+  input, textarea, select { font:inherit; padding:5px 7px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:4px; }
+  textarea { min-width:320px; min-height:70px; font-family:ui-monospace, monospace; font-size:12px; }
+  button { font:inherit; padding:5px 10px; border-radius:4px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button.p { background:var(--acc); border-color:var(--acc); color:#fff; }
+  pre { background:var(--card); border:1px solid var(--line); padding:10px; overflow:auto; max-height:420px; font-size:12px; white-space:pre-wrap; word-break:break-all; }
+  code { font-family:ui-monospace, monospace; font-size:12px; word-break:break-all; }
+  .st-succeeded,.st-success,.st-completed { color:var(--ok); } .st-failed,.st-failure,.st-rejected { color:var(--bad); }
+  .st-pending_approval,.st-queued,.st-running,.st-in_progress { color:var(--warn); }
+  .mut { color:var(--mut); } h3 { margin:18px 0 8px; font-size:14px; }
+  .note { background:var(--card); border:1px solid var(--line); padding:10px; margin-bottom:16px; }
+  .wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<header><b>boxci</b><nav id="nav"></nav><span class="mut" id="who" style="margin-left:auto"></span></header>
+<main id="app"></main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(method, path, body) {
+  const r = await fetch(path, {method, headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 401 && path !== '/api/login') { showLogin(); throw new Error('unauthorized'); }
+  const t = await r.text(); const j = t ? JSON.parse(t) : null;
+  if (!r.ok) { alert((j && j.error) || r.status); throw new Error(j && j.error); }
+  return j;
+}
+const st = s => `<span class="st-${esc(s)}">${esc(s)}</span>`;
+const t = s => s ? esc(String(s).replace('T',' ').replace('Z','')) : '';
+function table(cols, rows, extra) {
+  if (!rows.length) return '<p class="mut">Nothing yet.</p>';
+  return `<div class="wrap"><table><tr>${cols.map(c=>`<th>${c[0]}</th>`).join('')}${extra?'<th></th>':''}</tr>${rows.map(r=>
+    `<tr>${cols.map(c=>`<td>${c[1](r)}</td>`).join('')}${extra?`<td>${extra(r)}</td>`:''}</tr>`).join('')}</table></div>`;
+}
+function formVals(f) { return Object.fromEntries(new FormData(f).entries()); }
+
+const pages = {
+  async Jobs() {
+    const [jobs, m] = await Promise.all([api('GET','/api/jobs'), api('GET','/api/metrics')]);
+    return `<div class="note">Last 24h — jobs: ${esc(JSON.stringify(m.jobs_24h_by_status))} · runners busy: ${esc(JSON.stringify(m.runners_by_pool))} · queued: ${esc(JSON.stringify(m.queued_work))}</div>` +
+      table([['Job', r=>`<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name)}</a><div class="mut">${esc(r.workflow)}</div>`], ['Repo', r=>esc(r.repo)],
+        ['Pool', r=>esc(r.pool)], ['Status', r=>st(r.conclusion || r.status)], ['Runner', r=>esc(r.runner)], ['Queued', r=>t(r.created)], ['Finished', r=>t(r.finished)]], jobs);
+  },
+  async Pools() {
+    const pools = await api('GET','/api/pools');
+    return `<form data-act="pool"><label>Label (runs-on)<input name="label" required placeholder="boxci-linux"></label>
+      <label>Docker image<input name="image" size="34" placeholder="ghcr.io/actions/actions-runner:latest"></label>
+      <label>Max runners<input name="max_runners" type="number" value="2" min="0" style="width:80px"></label>
+      <label>CPUs<input name="cpus" placeholder="2" style="width:60px"></label><label>Memory<input name="memory" placeholder="4g" style="width:70px"></label>
+      <button class="p">Create / update pool</button></form>
+      <p class="mut">Use in a workflow: <code>runs-on: [self-hosted, &lt;label&gt;]</code>. Each job gets a fresh, ephemeral container.</p>` +
+      table([['Label', r=>`<code>${esc(r.label)}</code>`], ['Image', r=>`<code>${esc(r.image)}</code>`], ['Running', r=>`${r.running} / ${r.max_runners}`], ['Queued', r=>r.queued], ['Limits', r=>esc([r.cpus&&r.cpus+' cpu', r.memory].filter(Boolean).join(', '))]],
+        pools, r=>`<button data-scale="${esc(r.label)}" data-max="${r.max_runners}">Scale</button> <button data-del="/api/pools/${encodeURIComponent(r.label)}">Delete</button>`);
+  },
+  async Tasks() {
+    const [tasks, targets, runs] = await Promise.all([api('GET','/api/tasks'), api('GET','/api/targets'), api('GET','/api/runs')]);
+    return `<form data-act="task"><label>Name<input name="name" required placeholder="deploy-web"></label>
+      <label>Target<select name="target">${targets.map(g=>`<option>${esc(g.name)}</option>`).join('')}</select></label>
+      <label>Secrets (comma separated)<input name="secrets" placeholder="DB_URL,API_KEY"></label>
+      <label>Script<textarea name="script" required placeholder="cd /srv/app && git pull && docker compose up -d"></textarea></label>
+      <button class="p">Save task</button></form>` +
+      table([['Task', r=>`<b>${esc(r.name)}</b>`], ['Target', r=>esc(r.target)], ['Secrets', r=>esc(JSON.parse(r.secrets).join(', '))], ['Script', r=>`<code>${esc(r.script.slice(0,160))}</code>`]],
+        tasks, r=>`<button class="p" data-run="${esc(r.name)}">Run</button> <button data-del="/api/tasks/${encodeURIComponent(r.name)}">Delete</button>`) +
+      `<h3>Run history</h3>` +
+      table([['Run', r=>`<a data-log="${esc(r.id)}" href="#">${esc(r.id)}</a>`], ['Task', r=>esc(r.task)], ['Target', r=>esc(r.target)], ['Status', r=>st(r.status)],
+        ['Exit', r=>esc(r.exit_code)], ['By', r=>esc(r.triggered_by)], ['Created', r=>t(r.created)]],
+        runs, r=> r.status==='pending_approval' ? `<button class="p" data-approve="${esc(r.id)}">Approve</button> <button data-reject="${esc(r.id)}">Reject</button>` : '') +
+      `<div id="log"></div>`;
+  },
+  async Targets() {
+    const [targets, keys] = await Promise.all([api('GET','/api/targets'), api('GET','/api/ssh-keys')]);
+    return `<form data-act="target"><label>Name<input name="name" required placeholder="prod-web"></label>
+      <label>Host (<code>local</code> or user@host[:port])<input name="host" required placeholder="deploy@10.0.0.5"></label>
+      <label>SSH key<select name="ssh_key"><option value="">—</option>${keys.map(k=>`<option>${esc(k.name)}</option>`).join('')}</select></label>
+      <label style="flex-direction:row;gap:4px;align-items:center"><input type="checkbox" name="protected"> protected (needs approval)</label>
+      <button class="p">Save target</button></form>` +
+      table([['Name', r=>`<b>${esc(r.name)}</b>`], ['Host', r=>`<code>${esc(r.host)}</code>`], ['SSH key', r=>esc(r.ssh_key)], ['Protected', r=>r.protected?'yes':'']],
+        targets, r=>`<button data-del="/api/targets/${encodeURIComponent(r.name)}">Delete</button>`);
+  },
+  async Secrets() {
+    const [secrets, keys] = await Promise.all([api('GET','/api/secrets'), api('GET','/api/ssh-keys')]);
+    return `<p class="mut">Secrets are encrypted at rest and write-only: they're injected into task processes, redacted from logs, and every use is audited. They are not GitHub Actions secrets.</p>
+      <form data-act="secret"><label>Name<input name="name" required placeholder="DB_URL"></label><label>Value<input name="value" type="password" required size="40" autocomplete="off"></label><button class="p">Set secret</button></form>` +
+      table([['Secret', r=>`<code>${esc(r.name)}</code>`], ['Updated', r=>t(r.updated)]], secrets, r=>`<button data-del="/api/secrets/${encodeURIComponent(r.name)}">Delete</button>`) +
+      `<h3>SSH keys</h3><form data-act="sshkey"><label>Name<input name="name" required placeholder="deploy"></label><button class="p">Generate keypair</button></form>
+      <p class="mut">Add the public key to <code>~/.ssh/authorized_keys</code> on the target. The private key never leaves boxci.</p>` +
+      table([['Key', r=>`<b>${esc(r.name)}</b>`], ['Public key', r=>`<code>${esc(r.public_key)}</code>`], ['Created', r=>t(r.created)]], keys, r=>`<button data-del="/api/ssh-keys/${encodeURIComponent(r.name)}">Delete</button>`);
+  },
+  async Tokens() {
+    const toks = await api('GET','/api/tokens');
+    return `<form data-act="token"><label>Name<input name="name" required placeholder="claude-mcp"></label>
+      <label>Scope<select name="scope"><option>read</option><option>operate</option><option>admin</option><option>agent</option></select></label><button class="p">Create token</button></form>
+      <p class="mut"><b>read</b>: view everything (default for MCP) · <b>operate</b>: + run tasks, scale pools · <b>admin</b>: + config & secrets · <b>agent</b>: host agents only. Protected targets always need approval here in the dashboard.</p>
+      <div id="newtok"></div>` +
+      table([['Name', r=>esc(r.name)], ['Scope', r=>esc(r.scope)], ['Created', r=>t(r.created)]], toks, r=>`<button data-del="/api/tokens/${encodeURIComponent(r.id)}">Revoke</button>`);
+  },
+  async Audit() {
+    return table([['At', r=>t(r.at)], ['Actor', r=>esc(r.actor)], ['Action', r=>esc(r.action)], ['Detail', r=>`<code>${esc(r.detail)}</code>`]], await api('GET','/api/audit'));
+  },
+  async GitHub() {
+    const g = await api('GET','/api/github');
+    if (g.configured) return `<div class="note">GitHub App <b>${esc(g.slug)}</b> (id ${esc(g.app_id)}) is set up. <a href="${esc(g.install_url)}" target="_blank" rel="noopener">Install it on repositories</a>.</div>`;
+    return `<div class="note"><p>Step 1: create a GitHub App for this boxci install. GitHub will redirect back here.</p>
+      <p class="mut">With a public <code>--url</code>, GitHub sends job webhooks here. With a local URL (localhost, LAN IP) the app is created without a webhook, so run the server with <code>--poll 20s</code>.</p>
+      <form id="ghform" method="post" style="border:0;padding:0" action="https://github.com/settings/apps/new?state=${esc(g.state)}">
+        <input type="hidden" name="manifest" value="${esc(g.manifest)}">
+        <label>Organization (optional)<input id="ghorg" placeholder="my-org"></label><button class="p">Create GitHub App</button></form></div>`;
+  },
+};
+
+let cur = location.hash.slice(1) || 'Jobs';
+async function render() {
+  $('#nav').innerHTML = Object.keys(pages).map(p=>`<a class="${p===cur?'on':''}" href="#${p}">${p}</a>`).join('');
+  try { $('#app').innerHTML = await pages[cur](); } catch (e) {}
+}
+window.onhashchange = () => { cur = location.hash.slice(1) || 'Jobs'; render(); };
+
+document.addEventListener('submit', async e => {
+  const f = e.target, act = f.dataset.act;
+  if (f.id === 'ghform') { const o = $('#ghorg').value.trim(); if (o) f.action = f.action.replace('/settings/apps/new', `/organizations/${encodeURIComponent(o)}/settings/apps/new`); return; }
+  if (!act) return;
+  e.preventDefault(); const v = formVals(f);
+  if (act === 'pool') await api('POST','/api/pools', {...v, max_runners: +v.max_runners});
+  if (act === 'task') await api('POST','/api/tasks', {...v, secrets: v.secrets.split(',').map(s=>s.trim()).filter(Boolean)});
+  if (act === 'target') await api('POST','/api/targets', {...v, protected: !!v.protected});
+  if (act === 'secret') await api('PUT','/api/secrets/'+encodeURIComponent(v.name), {value: v.value});
+  if (act === 'sshkey') { const k = await api('POST','/api/ssh-keys', v); await render(); return; }
+  if (act === 'token') { const k = await api('POST','/api/tokens', v); await render();
+    $('#newtok').innerHTML = `<div class="note">Copy this ${esc(k.scope)} token now — it won't be shown again:<pre>${esc(k.token)}</pre></div>`; return; }
+  render();
+});
+document.addEventListener('click', async e => {
+  const d = e.target.dataset; if (!d) return;
+  if (d.del) { if (confirm('Delete?')) { await api('DELETE', d.del); render(); } }
+  if (d.scale) { const n = prompt('Max runners for '+d.scale, d.max); if (n!==null) { await api('POST',`/api/pools/${encodeURIComponent(d.scale)}/scale`, {max_runners:+n}); render(); } }
+  if (d.run) { const r = await api('POST',`/api/tasks/${encodeURIComponent(d.run)}/run`); await render(); if (r.status!=='pending_approval') showLog(r.id); }
+  if (d.approve) { await api('POST',`/api/runs/${d.approve}/approve`); await render(); showLog(d.approve); }
+  if (d.reject) { await api('POST',`/api/runs/${d.reject}/reject`); render(); }
+  if (d.log) { e.preventDefault(); showLog(d.log); }
+});
+let logTimer;
+async function showLog(id) {
+  clearTimeout(logTimer);
+  const r = await api('GET','/api/runs/'+id); const el = $('#log'); if (!el) return;
+  el.innerHTML = `<h3>Run ${esc(id)} — ${st(r.status)}</h3><pre>${esc(r.log) || '<span class="mut">(no output yet)</span>'}</pre>`;
+  if (['queued','running'].includes(r.status)) logTimer = setTimeout(()=>showLog(id), 1500); else if (r.status !== 'pending_approval') render().then(()=>{ const l=$('#log'); if(l) l.innerHTML = el.innerHTML; });
+}
+function showLogin() {
+  $('#nav').innerHTML = ''; $('#who').textContent = '';
+  $('#app').innerHTML = `<form id="login" style="max-width:520px;margin:60px auto"><label style="flex:1">Admin token<input name="token" type="password" required></label><button class="p">Log in</button></form>`;
+  $('#login').onsubmit = async e => { e.preventDefault(); await api('POST','/api/login', formVals(e.target)); boot(); };
+}
+async function boot() {
+  try { const me = await api('GET','/api/me'); $('#who').innerHTML = `${esc(me.name)} · <a href="#" id="out">log out</a>`;
+    $('#out').onclick = async e => { e.preventDefault(); await api('POST','/api/logout'); showLogin(); }; render(); } catch (e) {}
+}
+boot();
+</script>
+</body>
+</html>

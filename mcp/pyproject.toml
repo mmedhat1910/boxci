@@ -1,0 +1,16 @@
+[project]
+name = "boxci-mcp"
+version = "0.1.0"
+description = "MCP server for boxci (self-hosted runners + deploys)"
+requires-python = ">=3.10"
+dependencies = ["fastmcp>=2.3", "httpx>=0.27"]
+
+[project.scripts]
+boxci-mcp = "boxci_mcp:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+include = ["boxci_mcp.py"]
