@@ -43,6 +43,7 @@ func (s *Server) githubStatus(w http.ResponseWriter, r *http.Request, c caller) 
 			"administration": "write", // repo-level JIT runner registration
 			"actions":        "read",
 			"metadata":       "read",
+			"contents":       "read", // clone repos to build releases
 		},
 	}
 	// GitHub rejects webhook URLs it can't reach. Local installs get an app

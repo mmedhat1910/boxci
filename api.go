@@ -21,6 +21,9 @@ type Server struct {
 	db      *sql.DB
 	box     *Box
 	baseURL string
+
+	noAgent    bool   // no built-in agent, so no builds
+	buildCache string // Docker build cache limit, e.g. 20GB
 }
 
 var scopeLevel = map[string]int{"read": 1, "operate": 2, "admin": 3}
@@ -133,6 +136,8 @@ func (s *Server) routes() http.Handler {
 	m.HandleFunc("GET /api/runs/{id}", s.need("read", s.getOne(`SELECT * FROM runs WHERE org_id=? AND id=?`)))
 	m.HandleFunc("POST /api/runs/{id}/approve", s.need("human", s.decideRun(true)))
 	m.HandleFunc("POST /api/runs/{id}/reject", s.need("human", s.decideRun(false)))
+
+	s.releaseRoutes(m)
 
 	// secrets & ssh keys (write-only)
 	m.HandleFunc("GET /api/secrets", s.need("read", s.list(`SELECT name,updated FROM secrets WHERE org_id=? ORDER BY name`)))
@@ -387,7 +392,7 @@ func (s *Server) runTask(w http.ResponseWriter, r *http.Request, c caller) {
 }
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request, c caller) {
-	q := `SELECT id,task,target,status,triggered_by,exit_code,created,started,finished FROM runs WHERE org_id=?`
+	q := `SELECT id,kind,project,release,task,target,status,triggered_by,exit_code,created,started,finished FROM runs WHERE org_id=?`
 	args := []any{org}
 	if t := r.URL.Query().Get("task"); t != "" {
 		q += ` AND task=?`
@@ -417,7 +422,12 @@ func (s *Server) decideRun(approve bool) ctxHandler {
 			return
 		}
 		if approve {
-			tx.Exec(`INSERT INTO work (id,org_id,kind,ref,status,created) VALUES (?,?,'task',?,'queued',?)`, newID(), org, id, now())
+			var kind, agent string
+			tx.QueryRow(`SELECT kind FROM runs WHERE id=?`, id).Scan(&kind)
+			if kind != "task" {
+				agent = builtinAgent // it has the images
+			}
+			insertRunWork(tx, id, agent)
 		} else {
 			tx.Exec(`UPDATE runs SET finished=? WHERE id=?`, now(), id)
 		}
@@ -532,6 +542,7 @@ type WorkItem struct {
 	Script string            `json:"script,omitempty"`
 	Env    map[string]string `json:"env,omitempty"`
 	SSHKey string            `json:"ssh_key,omitempty"`
+	Files  map[string]string `json:"files,omitempty"` // private files put in $BOXCI_TMP
 }
 
 func (s *Server) agentNext(w http.ResponseWriter, r *http.Request, c caller) {
@@ -557,9 +568,14 @@ func (s *Server) agentNext(w http.ResponseWriter, r *http.Request, c caller) {
 // claim picks the oldest queued work item that fits its pool's capacity.
 func (s *Server) claim(agent string) (*WorkItem, error) {
 	rows, err := s.queryMaps(`SELECT w.id,w.kind,w.ref,w.pool FROM work w LEFT JOIN pools p ON p.label=w.pool
-		WHERE w.org_id=? AND w.status='queued' AND (w.kind='task' OR
+		LEFT JOIN runs r ON w.kind='task' AND r.id=w.ref
+		WHERE w.org_id=? AND w.status='queued' AND (w.agent='' OR w.agent=?) AND (w.kind='task' OR
 		  (SELECT COUNT(*) FROM work x WHERE x.pool=w.pool AND x.status='claimed') < COALESCE(p.max_runners,0))
-		ORDER BY w.created LIMIT 1`, org)
+		  -- one build per project and one deploy per project and server at a time
+		  AND (w.kind!='task' OR r.kind='task' OR NOT EXISTS (SELECT 1 FROM work x JOIN runs y ON y.id=x.ref
+		    WHERE x.kind='task' AND x.status='claimed' AND y.kind!='task' AND y.project=r.project
+		    AND (CASE WHEN y.kind='deploy' THEN y.target ELSE '' END)=(CASE WHEN r.kind='deploy' THEN r.target ELSE '' END)))
+		ORDER BY w.created, w.rowid LIMIT 1`, org, agent)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -592,6 +608,11 @@ func (s *Server) buildWork(wid, kind, ref, pool string) (*WorkItem, error) {
 		}
 		return &WorkItem{Kind: kind, ID: wid, Image: image, Repo: repo, CPUs: cpus, Memory: memory, JITConfig: jit}, nil
 	}
+	var runKind string
+	s.db.QueryRow(`SELECT kind FROM runs WHERE id=?`, ref).Scan(&runKind)
+	if runKind != "task" {
+		return s.buildReleaseWork(wid, ref, runKind)
+	}
 	var task, script, secJSON, host, keyName string
 	err := s.db.QueryRow(`SELECT r.task, t.script, t.secrets, g.host, g.ssh_key FROM runs r
 		JOIN tasks t ON t.org_id=r.org_id AND t.name=r.task JOIN targets g ON g.org_id=r.org_id AND g.name=r.target
@@ -603,24 +624,14 @@ func (s *Server) buildWork(wid, kind, ref, pool string) (*WorkItem, error) {
 	json.Unmarshal([]byte(secJSON), &names)
 	env := map[string]string{}
 	for _, n := range names {
-		var ct string
-		if err := s.db.QueryRow(`SELECT ciphertext FROM secrets WHERE org_id=? AND name=?`, org, n).Scan(&ct); err != nil {
-			return nil, errors.New("missing secret " + n)
+		if env[n], err = s.secretValue(n); err != nil {
+			return nil, err
 		}
-		v, err := s.box.Open(ct)
-		if err != nil {
-			return nil, errors.New("cannot decrypt secret " + n)
-		}
-		env[n] = v
 	}
 	item := &WorkItem{Kind: kind, ID: wid, RunID: ref, Host: host, Script: script, Env: env}
 	if host != "local" {
-		var ct string
-		if err := s.db.QueryRow(`SELECT private_ciphertext FROM ssh_keys WHERE org_id=? AND name=?`, org, keyName).Scan(&ct); err != nil {
-			return nil, errors.New("missing ssh key " + keyName)
-		}
-		if item.SSHKey, err = s.box.Open(ct); err != nil {
-			return nil, errors.New("cannot decrypt ssh key " + keyName)
+		if item.SSHKey, err = s.sshKey(keyName); err != nil {
+			return nil, err
 		}
 	}
 	s.db.Exec(`UPDATE runs SET status='running', started=? WHERE id=?`, now(), ref)
@@ -642,7 +653,8 @@ func (s *Server) agentLog(w http.ResponseWriter, r *http.Request, c caller) {
 
 func (s *Server) agentFinish(w http.ResponseWriter, r *http.Request, c caller) {
 	var in struct {
-		ExitCode int `json:"exit_code"`
+		ExitCode int    `json:"exit_code"`
+		Result   string `json:"result"`
 	}
 	if readJSON(r, &in) != nil {
 		httpErr(w, 400, "bad json")
@@ -653,8 +665,21 @@ func (s *Server) agentFinish(w http.ResponseWriter, r *http.Request, c caller) {
 		status = "failed"
 	}
 	id := r.PathValue("id")
-	s.db.Exec(`UPDATE runs SET status=?, exit_code=?, finished=? WHERE id=?`, status, in.ExitCode, now(), id)
+	var kind string
+	s.db.QueryRow(`SELECT kind FROM runs WHERE id=?`, id).Scan(&kind)
+	if kind == "build" && status == "succeeded" {
+		if err := s.saveBuildResult(id, in.Result); err != nil {
+			status = "failed"
+			s.db.Exec(`UPDATE runs SET log = log || ? WHERE id=?`, "boxci: "+err.Error()+"\n", id)
+		}
+	}
+	res, err := s.db.Exec(`UPDATE runs SET status=?, exit_code=?, finished=? WHERE id=? AND status='running'`, status, in.ExitCode, now(), id)
 	s.db.Exec(`UPDATE work SET status='done' WHERE kind='task' AND ref=?`, id)
+	if err == nil && kind == "build" && status == "succeeded" {
+		if n, _ := res.RowsAffected(); n == 1 {
+			s.autoDeploy(id)
+		}
+	}
 	w.WriteHeader(204)
 }
 

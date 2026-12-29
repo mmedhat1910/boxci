@@ -79,6 +79,31 @@ def get_task_logs(run_id: str) -> dict:
 
 
 @mcp.tool
+def list_projects() -> list:
+    """List projects: the repos each one groups and the servers it deploys to."""
+    return _api("GET", "/api/projects")
+
+
+@mcp.tool
+def get_project(name: str) -> dict:
+    """Get a project's releases (versions per repo, build status), deploys, and what is live on each server."""
+    return _api("GET", f"/api/projects/{name}")
+
+
+@mcp.tool
+def build_release(project: str, refs: dict[str, str], fresh: bool = False) -> dict:
+    """Build a release. refs maps repo name to a tag, branch or commit; repos left out keep the version of the
+    latest release. Servers marked automatic get it once built. Needs an operate token."""
+    return _api("POST", f"/api/projects/{project}/releases", json={"refs": refs, "fresh": fresh})
+
+
+@mcp.tool
+def deploy_release(project: str, number: int, target: str) -> dict:
+    """Copy a built release to a server and start it. Protected servers wait for approval in the dashboard. Needs an operate token."""
+    return _api("POST", f"/api/projects/{project}/releases/{number}/deploy", json={"target": target})
+
+
+@mcp.tool
 def list_secrets() -> list:
     """List secret names (values are never readable)."""
     return _api("GET", "/api/secrets")

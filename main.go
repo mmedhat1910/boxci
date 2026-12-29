@@ -7,8 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -16,6 +18,13 @@ func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		killTasks()
+		os.Exit(1)
+	}()
 	switch os.Args[1] {
 	case "server":
 		serverCmd(os.Args[2:])
@@ -53,6 +62,8 @@ func serverCmd(args []string) {
 	poll := fs.Duration("poll", 0, "poll GitHub for queued jobs every N (use when webhooks can't reach this box), e.g. 20s")
 	noAgent := fs.Bool("no-agent", false, "don't run the built-in local agent")
 	capacity := fs.Int("capacity", 4, "built-in agent capacity")
+	tagPoll := fs.Duration("tag-poll", time.Minute, "how often to look for new tags in projects that build them automatically")
+	buildCache := fs.String("build-cache", "20GB", "trim this box's Docker build cache to this size before each release build (\"\" = never)")
 	fs.Parse(args)
 
 	os.MkdirAll(*data, 0o700)
@@ -64,7 +75,7 @@ func serverCmd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &Server{db: db, box: box, baseURL: strings.TrimRight(*base, "/")}
+	s := &Server{db: db, box: box, baseURL: strings.TrimRight(*base, "/"), noAgent: *noAgent, buildCache: *buildCache}
 
 	// First start: mint an admin token and show it once.
 	var n int
@@ -77,19 +88,26 @@ func serverCmd(args []string) {
 	if *poll > 0 {
 		go s.poll(*poll)
 	}
+	if *tagPoll > 0 {
+		go s.watchTags(*tagPoll)
+	}
 	// Work the previous built-in agent held died with it.
-	db.Exec(`UPDATE runs SET status='failed', log=log||'boxci: agent restarted\n', finished=? WHERE status='running'
+	db.Exec(`UPDATE runs SET status='failed', log=log||'boxci: agent restarted'||char(10), finished=? WHERE status='running'
 		AND id IN (SELECT ref FROM work WHERE status='claimed' AND agent='builtin-agent')`, now())
 	db.Exec(`UPDATE work SET status='lost' WHERE status='claimed' AND agent='builtin-agent'`)
 	if !*noAgent {
 		// The built-in agent still talks to the control plane over HTTP, exactly
 		// like a remote one. Its token is per-process and never persisted.
 		db.Exec(`DELETE FROM tokens WHERE name='builtin-agent'`)
-		tok, _ := s.insertToken("builtin-agent", "agent")
+		tok, _ := s.insertToken(builtinAgent, "agent")
+		// A crash can leave run files (including keys) behind.
+		tmp := filepath.Join(*data, "tmp")
+		os.RemoveAll(tmp)
+		os.MkdirAll(tmp, 0o700)
 		local := "http://127.0.0.1" + (*addr)[strings.LastIndex(*addr, ":"):]
 		go func() {
 			time.Sleep(300 * time.Millisecond)
-			(&Agent{Server: local, Token: tok, Capacity: *capacity, CacheDir: filepath.Join(*data, "cache")}).Run()
+			(&Agent{Server: local, Token: tok, Capacity: *capacity, CacheDir: filepath.Join(*data, "cache"), TmpDir: tmp}).Run()
 		}()
 	}
 

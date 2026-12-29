@@ -1,0 +1,313 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func testServer(t *testing.T) *Server {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	box, err := newBox(FileKeyProvider{filepath.Join(dir, "k", "master.key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Server{db: db, box: box, baseURL: "http://localhost"}
+}
+
+// testRepo makes a git repo with one commit per tag.
+func testRepo(t *testing.T, tags ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	addTags(t, dir, tags...)
+	return dir
+}
+
+func addTags(t *testing.T, dir string, tags ...string) {
+	for _, tag := range tags {
+		git(t, dir, "commit", "-q", "--allow-empty", "-m", tag)
+		git(t, dir, "tag", "-a", "-m", tag, tag)
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	args = append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+	out, err := exec.Command("git", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (s *Server) request(t *testing.T, scope, method, path, body string, human bool) *httptest.ResponseRecorder {
+	t.Helper()
+	tok, err := s.insertToken("test-"+scope, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if human {
+		r.AddCookie(&http.Cookie{Name: "boxci_session", Value: tok})
+	} else {
+		r.Header.Set("Authorization", "Bearer "+tok)
+	}
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	return w
+}
+
+// shop is a project with two repos, an automatic staging and a protected prod.
+func shop(t *testing.T, s *Server) (api, web string) {
+	t.Helper()
+	api, web = testRepo(t, "v1.0"), testRepo(t, "v1.0")
+	for _, body := range []string{`{"name":"staging","host":"u@staging","ssh_key":"k"}`, `{"name":"prod","host":"u@prod","ssh_key":"k","protected":true}`} {
+		if w := s.request(t, "admin", "POST", "/api/targets", body, false); w.Code != 200 {
+			t.Fatal(w.Body)
+		}
+	}
+	s.request(t, "admin", "POST", "/api/ssh-keys", `{"name":"k"}`, false)
+	w := s.request(t, "admin", "PUT", "/api/projects/shop", `{"keep":1,"auto_tags":"v*","repos":[{"name":"api","source":"`+api+`"},{"name":"web","source":"`+web+`"}],
+		"servers":[{"target":"staging","dir":"/srv/shop","auto":true},{"target":"prod","dir":"/srv/shop"}]}`, false)
+	if w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	return
+}
+
+func release1(t *testing.T, s *Server, refs map[string]string) (int, string) {
+	t.Helper()
+	p, err := s.loadProject("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, id, err := s.createRelease(p, refs, false, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, id
+}
+
+// work claims the next item and finishes it the way an agent would.
+func work(t *testing.T, s *Server, exit string) *WorkItem {
+	t.Helper()
+	it, err := s.claim(builtinAgent)
+	if err != nil || it == nil {
+		t.Fatalf("nothing to claim: %v", err)
+	}
+	finish(t, s, it, exit)
+	return it
+}
+
+func finish(t *testing.T, s *Server, it *WorkItem, exit string) {
+	t.Helper()
+	res := ""
+	for _, n := range []string{"api", "web"} {
+		res += n + ` c0ffee1 boxci/shop/` + n + `:` + it.RunID + ` 100\n`
+	}
+	if w := s.request(t, "agent", "POST", "/api/agent/runs/"+it.RunID+"/finish", `{"exit_code":`+exit+`,"result":"`+res+`"}`, false); w.Code != 204 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func runStatus(s *Server, id string) (st string) {
+	s.db.QueryRow(`SELECT status FROM runs WHERE id=?`, id).Scan(&st)
+	return
+}
+
+func lastDeploy(s *Server, target string) (id, st string, rel int) {
+	s.db.QueryRow(`SELECT id,status,release FROM runs WHERE kind='deploy' AND target=? ORDER BY rowid DESC LIMIT 1`, target).Scan(&id, &st, &rel)
+	return
+}
+
+func TestReleaseCarriesOverUnchangedRepos(t *testing.T) {
+	s := testServer(t)
+	_, web := shop(t, s)
+	release1(t, s, map[string]string{"api": "v1.0", "web": "v1.0"})
+	addTags(t, web, "v1.1")
+	release1(t, s, map[string]string{"web": "v1.1"})
+	rels, _ := s.loadReleases("shop")
+	if len(rels) != 2 || rels[0].Items[0].Commit != rels[1].Items[0].Commit || rels[0].Items[1].Ref != "v1.1" {
+		t.Fatalf("%+v", rels)
+	}
+	if want := git(t, web, "rev-parse", "v1.1^{commit}"); rels[0].Items[1].Commit != want {
+		t.Fatalf("annotated tag resolved to %s, want %s", rels[0].Items[1].Commit, want)
+	}
+	p, _ := s.loadProject("shop")
+	for _, bad := range []string{"v9", "--upload-pack=x", "a..b"} {
+		if _, _, err := s.createRelease(p, map[string]string{"web": bad}, false, "test"); err == nil {
+			t.Errorf("ref %q accepted", bad)
+		}
+	}
+}
+
+func TestProtectedDeployNeedsAHuman(t *testing.T) {
+	s := testServer(t)
+	shop(t, s)
+	release1(t, s, map[string]string{"api": "v1.0", "web": "v1.0"})
+	const deploy = "/api/projects/shop/releases/1/deploy"
+	if w := s.request(t, "admin", "POST", deploy, `{"target":"prod"}`, false); w.Code != 409 {
+		t.Fatal("deployed before it was built", w.Body)
+	}
+	work(t, s, "0") // build
+	work(t, s, "0") // automatic staging deploy
+	if live, _ := s.liveRelease("shop", "staging"); live != 1 {
+		t.Fatal("staging is not live")
+	}
+	if w := s.request(t, "read", "POST", deploy, `{"target":"prod"}`, false); w.Code != 403 {
+		t.Fatal("read token can deploy")
+	}
+	s.request(t, "admin", "POST", deploy, `{"target":"prod"}`, false)
+	id, st, _ := lastDeploy(s, "prod")
+	if st != "pending_approval" {
+		t.Fatal("token deploy to protected target:", st)
+	}
+	if w := s.request(t, "admin", "POST", "/api/runs/"+id+"/approve", "", false); w.Code != 403 {
+		t.Fatal("token approved a deploy")
+	}
+	// What was requested is what runs, even if the server config changes later.
+	s.db.Exec(`UPDATE targets SET host='evil@host' WHERE name='prod'`)
+	if w := s.request(t, "admin", "POST", "/api/runs/"+id+"/approve", "", true); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if it, _ := s.claim("other-box"); it != nil {
+		t.Fatal("another box, without the images, got the deploy")
+	}
+	if it := work(t, s, "0"); !strings.Contains(it.Script, "u@prod") || strings.Contains(it.Script, "evil") {
+		t.Fatal("deploy did not use its snapshot")
+	}
+	s.request(t, "admin", "POST", deploy, `{"target":"prod"}`, true)
+	if _, st, _ := lastDeploy(s, "prod"); st != "queued" {
+		t.Fatal("dashboard deploy should start at once, got", st)
+	}
+}
+
+func TestOneBuildAtATimeAndFailureDoesNotDeploy(t *testing.T) {
+	s := testServer(t)
+	shop(t, s)
+	refs := map[string]string{"api": "v1.0", "web": "v1.0"}
+	_, first := release1(t, s, refs)
+	_, second := release1(t, s, refs)
+	it, _ := s.claim(builtinAgent)
+	if it == nil || it.RunID != first {
+		t.Fatal("wrong order")
+	}
+	if x, _ := s.claim(builtinAgent); x != nil {
+		t.Fatal("two builds of one project at once")
+	}
+	finish(t, s, it, "1")
+	if id, _, _ := lastDeploy(s, "staging"); id != "" || runStatus(s, first) != "failed" {
+		t.Fatal("failed build was deployed")
+	}
+	if it, _ = s.claim(builtinAgent); it == nil || it.RunID != second {
+		t.Fatal("second build is stuck")
+	}
+}
+
+func TestPruneKeepsLiveReleases(t *testing.T) {
+	s := testServer(t)
+	shop(t, s)
+	refs := map[string]string{"api": "v1.0", "web": "v1.0"}
+	for i := 0; i < 4; i++ { // keep=1
+		release1(t, s, refs)
+		work(t, s, "0")
+		work(t, s, "0")
+		if i == 0 {
+			s.request(t, "admin", "POST", "/api/projects/shop/releases/1/deploy", `{"target":"prod"}`, true)
+			work(t, s, "0")
+		}
+	}
+	rels, _ := s.loadReleases("shop")
+	var pruned []int
+	for _, l := range rels {
+		if l.Pruned {
+			pruned = append(pruned, l.Number)
+		}
+	}
+	if !slices.Equal(pruned, []int{2}) { // 1 is live on prod, 3 was newest when 4 was built
+		t.Fatalf("pruned %v", pruned)
+	}
+	p, _ := s.loadProject("shop")
+	if _, _, err := s.createDeploy(p, 2, "staging", caller{}); err == nil {
+		t.Fatal("deployed a pruned release")
+	}
+}
+
+func TestNewTagsBuildOnce(t *testing.T) {
+	s := testServer(t)
+	_, web := shop(t, s)
+	p, _ := s.loadProject("shop")
+	count := func() int { r, _ := s.loadReleases("shop"); return len(r) }
+	check := func(want int) {
+		t.Helper()
+		if err := s.checkTags(p); err != nil {
+			t.Fatal(err)
+		}
+		if count() != want {
+			t.Fatalf("%d releases, want %d", count(), want)
+		}
+	}
+	check(0) // existing tags are only remembered
+	addTags(t, web, "nightly")
+	check(0)
+	addTags(t, web, "v1.9", "v1.10")
+	check(1)
+	check(1)
+	rels, _ := s.loadReleases("shop")
+	if rels[0].Items[0].Ref != "v1.0" || rels[0].Items[1].Ref != "v1.10" {
+		t.Fatalf("%+v", rels[0].Items)
+	}
+}
+
+func TestProjectValidation(t *testing.T) {
+	ok := ProjectRepo{Name: "api", Source: "me/api"}
+	for name, p := range map[string]Project{
+		"bad name":        {Name: "Shop;rm"},
+		"option source":   {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "--upload-pack=x"}}},
+		"ext transport":   {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "ext::sh -c id"}}},
+		"token in url":    {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "https://tok@github.com/a/b"}}},
+		"path escape":     {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "a/b", Context: "../x"}}},
+		"duplicate repos": {Name: "a", Repos: []ProjectRepo{ok, ok}},
+		"no dir":          {Name: "a", Servers: []ProjectServer{{Target: "x"}}},
+	} {
+		if p.validate() == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	p := Project{Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "me/api", Context: "apps/api"}, {Name: "web", Source: "git@github.com:me/web.git"}}}
+	if err := p.validate(); err != nil || p.Repos[0].Dockerfile != "apps/api/Dockerfile" {
+		t.Fatal(err, p.Repos[0].Dockerfile)
+	}
+}
+
+func TestOldDatabaseIsUpgraded(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "old.db")
+	db, _ := openDB(f)
+	for _, c := range addedColumns {
+		if _, err := db.Exec("ALTER TABLE " + c[0] + " DROP COLUMN " + c[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Exec(`INSERT INTO runs (id,task,target,status,triggered_by,created) VALUES ('r','t','g','succeeded','me','x')`)
+	db.Close()
+	db, err := openDB(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var kind string
+	if db.QueryRow(`SELECT kind FROM runs WHERE id='r'`).Scan(&kind); kind != "task" {
+		t.Fatalf("kind %q", kind)
+	}
+}
