@@ -91,12 +91,14 @@ const (
 )
 
 var (
-	slugRe   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	ghRepoRe = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)
-	gitURLRe = regexp.MustCompile(`^(https://[^@\s]+|ssh://[^\s-]\S*|[A-Za-z0-9_.]+@[A-Za-z0-9][A-Za-z0-9.-]*:\S+|/\S+)$`)
-	refRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}$`)
-	shaRe    = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
-	relPath  = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_./ -]*$`)
+	slugRe     = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	ghRepoRe   = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)
+	gitURLRe   = regexp.MustCompile(`^(https://[^@\s]+|ssh://[^\s-]\S*|[A-Za-z0-9_.]+@[A-Za-z0-9][A-Za-z0-9.-]*:\S+|/\S+)$`)
+	refRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}$`)
+	shaRe      = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+	fullShaRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	imageTagRe = regexp.MustCompile(`^r[0-9]+-[0-9a-f]{7}-[0-9a-f]{6}$`)
+	relPath    = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_./ -]*$`)
 )
 
 func validSlug(s string) bool { return len(s) <= 40 && slugRe.MatchString(s) }
@@ -672,7 +674,9 @@ func (s *Server) autoDeploy(runID string) {
 	}
 }
 
-// saveBuildResult stores "name commit image size" lines written by the build script.
+// saveBuildResult stores "name commit image size" lines written by the build
+// script. They come from an agent and end up in deploy scripts, so they must
+// look exactly like something this build could have produced.
 func (s *Server) saveBuildResult(runID, result string) error {
 	var project, itemsJSON string
 	var number int
@@ -691,6 +695,10 @@ func (s *Server) saveBuildResult(runID, result string) error {
 		f := got[items[i].Name]
 		if f == nil {
 			return errors.New("build reported no image for " + items[i].Name)
+		}
+		tag, ok := strings.CutPrefix(f[2], imageRepo(project, items[i].Name)+":")
+		if !ok || !imageTagRe.MatchString(tag) || !fullShaRe.MatchString(f[1]) || !strings.HasPrefix(f[1], items[i].Commit) {
+			return errors.New("build reported an unexpected commit or image for " + items[i].Name)
 		}
 		items[i].Commit, items[i].Image = f[1], f[2]
 		items[i].Size, _ = strconv.ParseInt(f[3], 10, 64)
@@ -910,8 +918,8 @@ func buildScript(project string, number int, runID string, items []ReleaseItem, 
 		}
 		p(`[ -d "$m" ] || git init -q --bare "$m"`)
 		p(`g fetch -q --prune --force "$url" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'`)
-		p(`g cat-file -e %s 2>/dev/null || g fetch -q "$url" %s || true`, shellQuote(it.Commit+"^{commit}"), it.Commit)
-		p(`commit_%d=$(g rev-parse -q --verify %s) || { echo %s; exit 1; }`, i, shellQuote(it.Commit+"^{commit}"), shellQuote("commit "+it.Commit+" is not in "+it.Name))
+		// Never fetch a commit by hash: GitHub also serves commits from forks that way.
+		p(`commit_%d=$(g rev-parse -q --verify %s) || { echo %s; exit 1; }`, i, shellQuote(it.Commit+"^{commit}"), shellQuote("commit "+it.Commit+" is not on any branch or tag of "+it.Name))
 		p(`echo "%s %s is commit $commit_%d"`, it.Name, it.Ref, i)
 	}
 	for i, it := range items {
@@ -933,6 +941,14 @@ func buildScript(project string, number int, runID string, items []ReleaseItem, 
 		p(`  src="$BOXCI_TMP/src_%d"`, i)
 		p(`  git clone -q --shared --no-checkout "$BOXCI_WORK/git/%s/%s.git" "$src"`, project, it.Name)
 		p(`  git -C "$src" -c advice.detachedHead=false checkout -q --detach "$commit"`)
+		// Docker follows a symlinked build folder or Dockerfile, even out of the repo.
+		for _, f := range []string{it.Context, it.Dockerfile} {
+			parts := strings.Split(path.Clean(f), "/")
+			for n := range parts {
+				sub := strings.Join(parts[:n+1], "/")
+				p(`  if [ -L "$src/"%s ]; then echo %s; exit 1; fi`, shellQuote(sub), shellQuote(it.Name+": "+sub+" is a symlink; the build folder and Dockerfile must be real paths in the repo"))
+			}
+		}
 		args := `--progress=plain -t "$image" --label boxci.project=` + project + ` --label org.opencontainers.image.revision="$commit"`
 		if fresh {
 			args += " --pull --no-cache"

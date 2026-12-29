@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -112,12 +114,69 @@ func work(t *testing.T, s *Server, exit string) *WorkItem {
 
 func finish(t *testing.T, s *Server, it *WorkItem, exit string) {
 	t.Helper()
-	res := ""
-	for _, n := range []string{"api", "web"} {
-		res += n + ` c0ffee1 boxci/shop/` + n + `:` + it.RunID + ` 100\n`
-	}
-	if w := s.request(t, "agent", "POST", "/api/agent/runs/"+it.RunID+"/finish", `{"exit_code":`+exit+`,"result":"`+res+`"}`, false); w.Code != 204 {
+	if w := report(t, s, builtinAgent, it.RunID, exit, goodResult(s, it.RunID)); w.Code != 204 {
 		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func goodResult(s *Server, runID string) string {
+	var number int
+	s.db.QueryRow(`SELECT release FROM runs WHERE id=?`, runID).Scan(&number)
+	rels, _ := s.loadReleases("shop")
+	res := ""
+	for _, l := range rels {
+		for _, it := range l.Items {
+			if l.Number == number {
+				res += it.Name + " " + it.Commit + " boxci/shop/" + it.Name + ":r1-" + it.Commit[:7] + "-" + runID[:6] + " 100\n"
+			}
+		}
+	}
+	return res
+}
+
+func report(t *testing.T, s *Server, agent, runID, exit, result string) *httptest.ResponseRecorder {
+	t.Helper()
+	tok, err := s.insertToken(agent, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"exit_code": json.Number(exit), "result": result})
+	r := httptest.NewRequest("POST", "/api/agent/runs/"+runID+"/finish", bytes.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	return w
+}
+
+func TestBuildResultsAreNotTrusted(t *testing.T) {
+	refs := map[string]string{"api": "v1.0", "web": "v1.0"}
+	for name, change := range map[string]func(string) string{
+		"shell in image": func(r string) string { return strings.Replace(r, "boxci/shop/api:", "boxci/shop/api:$(id)", 1) },
+		"other image":    func(r string) string { return strings.Replace(r, "boxci/shop/api:", "evil/shop/api:", 1) },
+		"other commit":   func(r string) string { return strings.Replace(r, "api ", "api "+strings.Repeat("a", 40)+" ", 1) },
+		"shell in commit": func(r string) string {
+			f := strings.Fields(r)
+			return strings.Replace(r, f[1], "$(id)", 1)
+		},
+	} {
+		s := testServer(t)
+		shop(t, s)
+		_, id := release1(t, s, refs)
+		if w := report(t, s, builtinAgent, id, "0", goodResult(s, id)); w.Code != 409 {
+			t.Fatal("finished a run nobody claimed")
+		}
+		it, _ := s.claim(builtinAgent)
+		if w := report(t, s, "other-box", id, "0", goodResult(s, id)); w.Code != 409 || runStatus(s, id) != "running" {
+			t.Fatal("another agent finished this run")
+		}
+		report(t, s, builtinAgent, it.RunID, "0", change(goodResult(s, id)))
+		if d, _, _ := lastDeploy(s, "staging"); d != "" || runStatus(s, id) != "failed" {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	s := testServer(t)
+	if w := s.request(t, "admin", "POST", "/api/tokens", `{"name":"builtin-agent","scope":"agent"}`, false); w.Code != 400 {
+		t.Fatal("built-in agent's name can be taken")
 	}
 }
 

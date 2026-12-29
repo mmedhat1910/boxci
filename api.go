@@ -489,6 +489,10 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, c caller) {
 		httpErr(w, 400, "scope must be read, operate, admin or agent")
 		return
 	}
+	if in.Name == builtinAgent {
+		httpErr(w, 400, "that name is reserved") // runs belong to agents by name
+		return
+	}
 	tok, err := s.insertToken(in.Name, in.Scope)
 	if err != nil {
 		httpErr(w, 500, err.Error())
@@ -641,10 +645,22 @@ func (s *Server) buildWork(wid, kind, ref, pool string) (*WorkItem, error) {
 	return item, nil
 }
 
+// holdsRun tells whether this agent claimed the run and hasn't finished it.
+func (s *Server) holdsRun(agent, runID string) bool {
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM work w JOIN runs r ON r.id=w.ref WHERE w.org_id=? AND w.kind='task' AND w.ref=?
+		AND w.agent=? AND w.status='claimed' AND r.status='running'`, org, runID, agent).Scan(&n)
+	return n > 0
+}
+
 func (s *Server) agentLog(w http.ResponseWriter, r *http.Request, c caller) {
 	var in struct{ Chunk string }
 	if readJSON(r, &in) != nil {
 		httpErr(w, 400, "bad json")
+		return
+	}
+	if !s.holdsRun(c.Name, r.PathValue("id")) {
+		httpErr(w, 409, "this agent is not running that run")
 		return
 	}
 	s.db.Exec(`UPDATE runs SET log = log || ? WHERE id=? AND status='running'`, in.Chunk, r.PathValue("id"))
@@ -665,6 +681,10 @@ func (s *Server) agentFinish(w http.ResponseWriter, r *http.Request, c caller) {
 		status = "failed"
 	}
 	id := r.PathValue("id")
+	if !s.holdsRun(c.Name, id) {
+		httpErr(w, 409, "this agent is not running that run")
+		return
+	}
 	var kind string
 	s.db.QueryRow(`SELECT kind FROM runs WHERE id=?`, id).Scan(&kind)
 	if kind == "build" && status == "succeeded" {
