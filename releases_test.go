@@ -337,6 +337,8 @@ func TestProjectValidation(t *testing.T) {
 		"ext transport":   {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "ext::sh -c id"}}},
 		"token in url":    {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "https://tok@github.com/a/b"}}},
 		"path escape":     {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "a/b", Context: "../x"}}},
+		"digit first":     {Name: "a", Repos: []ProjectRepo{{Name: "3d", Source: "a/b"}}},
+		"key with https":  {Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "https://gitlab.com/a/b", SSHKey: "k"}}},
 		"duplicate repos": {Name: "a", Repos: []ProjectRepo{ok, ok}},
 		"no dir":          {Name: "a", Servers: []ProjectServer{{Target: "x"}}},
 	} {
@@ -347,6 +349,81 @@ func TestProjectValidation(t *testing.T) {
 	p := Project{Name: "a", Repos: []ProjectRepo{{Name: "api", Source: "me/api", Context: "apps/api"}, {Name: "web", Source: "git@github.com:me/web.git"}}}
 	if err := p.validate(); err != nil || p.Repos[0].Dockerfile != "apps/api/Dockerfile" {
 		t.Fatal(err, p.Repos[0].Dockerfile)
+	}
+}
+
+func TestPastedGitHubLink(t *testing.T) {
+	for _, src := range []string{"https://github.com/me/api", "https://github.com/me/api.git", "https://github.com/me/api/"} {
+		p := Project{Name: "a", Repos: []ProjectRepo{{Name: "api", Source: src, SSHKey: "k"}}}
+		if err := p.validate(); err != nil || p.Repos[0].Source != "me/api" {
+			t.Errorf("%s: %v %s", src, err, p.Repos[0].Source)
+		}
+	}
+}
+
+func TestAutoBuildEdgeCases(t *testing.T) {
+	s := testServer(t)
+	api, _ := shop(t, s)
+	release1(t, s, map[string]string{"api": "v1.0", "web": "v1.0"})
+	p, _ := s.loadProject("shop")
+	p.AutoTags = "*"
+	if err := s.checkTags(p); err != nil {
+		t.Fatal(err)
+	}
+	// A repo added later starts at its latest final version, not a release candidate.
+	p.Repos = append(p.Repos, ProjectRepo{Name: "worker", Source: testRepo(t, "v2.0.0-rc1", "v2.0.0")})
+	addTags(t, api, "api@1.1.0")
+	git(t, api, "tag", "we%ird") // legal in git, not something we build
+	if err := s.checkTags(p); err != nil {
+		t.Fatal(err)
+	}
+	rels, _ := s.loadReleases("shop")
+	if got := rels[0].Items; len(rels) != 2 || got[0].Ref != "api@1.1.0" || got[1].Ref != "v1.0" || got[2].Ref != "v2.0.0" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestUnclaimedWorkIsNotLost(t *testing.T) {
+	s := testServer(t)
+	shop(t, s)
+	_, id := release1(t, s, map[string]string{"api": "v1.0", "web": "v1.0"})
+	it, _ := s.claim(builtinAgent)
+	s.unclaim(it)
+	if x, _ := s.claim("other-box"); x != nil {
+		t.Fatal("build left the built-in agent")
+	}
+	if x, _ := s.claim(builtinAgent); x == nil || x.RunID != id {
+		t.Fatal("build was lost")
+	}
+}
+
+func TestDeletedTargetsDontBlockEdits(t *testing.T) {
+	s := testServer(t)
+	shop(t, s)
+	s.db.Exec(`DELETE FROM targets`)
+	if w := s.request(t, "admin", "PUT", "/api/projects/shop", `{"servers":[{"target":"prod","dir":"/srv/shop"}]}`, false); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if w := s.request(t, "admin", "PUT", "/api/projects/shop", `{"servers":[{"target":"new","dir":"/srv/shop"}]}`, false); w.Code != 400 {
+		t.Fatal("unknown target accepted")
+	}
+}
+
+func TestBackgroundProcessDoesNotFailTask(t *testing.T) {
+	s := testServer(t)
+	srv := httptest.NewServer(s.routes())
+	defer srv.Close()
+	tok, _ := s.insertToken(builtinAgent, "agent")
+	s.request(t, "admin", "POST", "/api/targets", `{"name":"here","host":"local"}`, false)
+	s.request(t, "admin", "POST", "/api/tasks", `{"name":"bg","target":"here","script":"sleep 12 & echo deployed"}`, false)
+	s.request(t, "admin", "POST", "/api/tasks/bg/run", "", false)
+	it, err := s.claim(builtinAgent)
+	if err != nil || it == nil {
+		t.Fatal(err)
+	}
+	(&Agent{Server: srv.URL, Token: tok}).runTask(*it)
+	if st := runStatus(s, it.RunID); st != "succeeded" {
+		t.Fatal(st)
 	}
 }
 

@@ -39,7 +39,7 @@ services:
   web: { image: "boxci/shop/web:live" }
 ```
 
-4. **New release** → pick a tag, branch or commit per repo. A commit must be on one of the repo's branches or tags. Repos left empty keep the version of the latest release that didn't fail.
+4. **New release** → pick a tag, branch or commit per repo. boxci only fetches branches and tags, so a commit must be on one of them. Repos left empty keep the version of the latest release that didn't fail.
 5. **Deploy to …** copies that release and runs `docker compose up -d` (or your own start command). To roll back, deploy an older release.
 
 - **Same image everywhere.** An image is built once per commit and build settings, so prod gets what you tested on staging. *Rebuild without cache* forces a new one.

@@ -94,7 +94,7 @@ var (
 	slugRe     = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	ghRepoRe   = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)
 	gitURLRe   = regexp.MustCompile(`^(https://[^@\s]+|ssh://[^\s-]\S*|[A-Za-z0-9_.]+@[A-Za-z0-9][A-Za-z0-9.-]*:\S+|/\S+)$`)
-	refRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}$`)
+	refRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+@=#-]{0,199}$`)
 	shaRe      = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 	fullShaRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	imageTagRe = regexp.MustCompile(`^r[0-9]+-[0-9a-f]{7}-[0-9a-f]{6}$`)
@@ -122,12 +122,22 @@ func (p *Project) validate() error {
 	seen := map[string]bool{}
 	for i := range p.Repos {
 		r := &p.Repos[i]
-		if !validSlug(r.Name) || seen[r.Name] {
-			return fmt.Errorf("repo name %q must be unique: lowercase letters, digits and single dashes", r.Name)
+		// It starts with a letter because it becomes a variable name (API_IMAGE).
+		if !validSlug(r.Name) || r.Name[0] <= '9' || seen[r.Name] {
+			return fmt.Errorf("repo name %q must be unique and start with a letter: lowercase letters, digits and single dashes", r.Name)
 		}
 		seen[r.Name] = true
 		if !ghRepoRe.MatchString(r.Source) && !gitURLRe.MatchString(r.Source) {
 			return fmt.Errorf("repo %s: source must be owner/name or a git URL without credentials", r.Name)
+		}
+		// A pasted GitHub link is the same as owner/name, which has App and key access.
+		if gh, ok := strings.CutPrefix(r.Source, "https://github.com/"); ok {
+			if gh = strings.TrimSuffix(strings.TrimSuffix(gh, "/"), ".git"); ghRepoRe.MatchString(gh) {
+				r.Source = gh
+			}
+		}
+		if r.SSHKey != "" && strings.HasPrefix(r.Source, "https://") {
+			return fmt.Errorf("repo %s: a deploy key needs an SSH address like git@host:owner/name.git", r.Name)
 		}
 		if r.Context == "" {
 			r.Context = "."
@@ -227,7 +237,11 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request, c caller) {
 	for _, v := range p.Servers {
 		live[v.Target], _ = s.liveRelease(p.Name, v.Target)
 	}
-	writeJSON(w, 200, map[string]any{"project": p, "releases": rels, "deploys": deploys, "live": live})
+	autoErr := ""
+	if e, ok := s.tagErrors.Load(p.Name); ok && p.AutoTags != "" {
+		autoErr = e.(string)
+	}
+	writeJSON(w, 200, map[string]any{"project": p, "releases": rels, "deploys": deploys, "live": live, "auto_error": autoErr})
 }
 
 func (s *Server) putProject(w http.ResponseWriter, r *http.Request, c caller) {
@@ -241,10 +255,19 @@ func (s *Server) putProject(w http.ResponseWriter, r *http.Request, c caller) {
 		httpErr(w, 400, err.Error())
 		return
 	}
+	had := map[string]bool{}
+	if old, err := s.loadProject(p.Name); err == nil {
+		for _, v := range old.Servers {
+			had[v.Target] = true
+		}
+	}
 	hosts := map[string]string{}
 	for _, v := range p.Servers {
 		var host string
 		if s.db.QueryRow(`SELECT host FROM targets WHERE org_id=? AND name=?`, org, v.Target).Scan(&host) != nil {
+			if had[v.Target] {
+				continue // target was deleted; don't block other edits
+			}
 			httpErr(w, 400, "no such target: "+v.Target)
 			return
 		}
@@ -362,14 +385,14 @@ func (s *Server) lsRemote(r ProjectRepo) (*repoRefs, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--heads", "--tags", "--sort=-v:refname", "--", url)
+	cmd := exec.CommandContext(ctx, "git", "-c", "versionsort.suffix=-", "ls-remote", "--heads", "--tags", "--sort=-v:refname", "--", url)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if header != "" {
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0="+header)
 	}
 	if key != "" {
-		dir, err := os.MkdirTemp("", "boxci-git-*")
+		dir, err := os.MkdirTemp(s.tmpDir, "boxci-git-*")
 		if err != nil {
 			return nil, err
 		}
@@ -486,6 +509,21 @@ func (s *Server) postRelease(w http.ResponseWriter, r *http.Request, c caller) {
 	writeJSON(w, 202, map[string]any{"number": n, "run_id": id})
 }
 
+// baseItems are the versions a new release starts from: those of the latest
+// release that didn't fail.
+func baseItems(rels []release) map[string]ReleaseItem {
+	base := map[string]ReleaseItem{}
+	for _, l := range rels {
+		if l.Status != "failed" {
+			for _, it := range l.Items {
+				base[it.Name] = it
+			}
+			break
+		}
+	}
+	return base
+}
+
 // createRelease pins a commit for every repo and queues the build. Repos
 // without a ref keep the commit they had in the latest release that didn't fail.
 func (s *Server) createRelease(p *Project, refs map[string]string, fresh bool, by string) (int, string, error) {
@@ -504,15 +542,7 @@ func (s *Server) createRelease(p *Project, refs map[string]string, fresh bool, b
 	if err != nil {
 		return 0, "", err
 	}
-	base := map[string]ReleaseItem{}
-	for _, l := range rels {
-		if l.Status != "failed" {
-			for _, it := range l.Items {
-				base[it.Name] = it
-			}
-			break
-		}
-	}
+	base := baseItems(rels)
 	var items []ReleaseItem
 	for _, repo := range p.Repos {
 		it := ReleaseItem{ProjectRepo: repo, Ref: strings.TrimSpace(refs[repo.Name])}
@@ -595,6 +625,9 @@ func (s *Server) postDeploy(w http.ResponseWriter, r *http.Request, c caller) {
 }
 
 func (s *Server) createDeploy(p *Project, number int, target string, c caller) (string, string, error) {
+	if s.noAgent {
+		return "", "", errors.New("deploys need the built-in agent (server was started with --no-agent)")
+	}
 	i := slices.IndexFunc(p.Servers, func(v ProjectServer) bool { return v.Target == target })
 	if i < 0 {
 		return "", "", fmt.Errorf("%q is not a server of this project", target)
@@ -775,7 +808,7 @@ func (s *Server) buildReleaseWork(wid, runID, kind string) (*WorkItem, error) {
 				used = append(used, "ssh_key="+it.SSHKey)
 			}
 			for _, n := range it.BuildSecrets {
-				if item.Env[n], err = s.secretValue(n); err != nil {
+				if item.Env["BOXCI_SECRET_"+n], err = s.secretValue(n); err != nil {
 					return nil, err
 				}
 				used = append(used, "secret="+n)
@@ -895,7 +928,7 @@ func buildScript(project string, number int, runID string, items []ReleaseItem, 
 		}
 	}
 	p("set -euo pipefail")
-	p("export GIT_TERMINAL_PROMPT=0 DOCKER_BUILDKIT=1 BUILDX_NO_DEFAULT_ATTESTATIONS=1")
+	p("export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 DOCKER_BUILDKIT=1 BUILDX_NO_DEFAULT_ATTESTATIONS=1")
 	p("docker version --format 'Docker {{.Server.Version}}'")
 	// Free space first, so a full disk can still recover.
 	b.WriteString(pruneScript(project, keep))
@@ -957,7 +990,7 @@ func buildScript(project string, number int, runID string, items []ReleaseItem, 
 			args += " --build-arg " + shellQuote(a)
 		}
 		for _, n := range it.BuildSecrets {
-			args += " --secret id=" + n + ",env=" + n
+			args += " --secret id=" + n + ",env=BOXCI_SECRET_" + n
 		}
 		p(`  docker build %s -f "$src/"%s "$src/"%s`, args, shellQuote(it.Dockerfile), shellQuote(it.Context))
 		p(`  rm -rf "$src"`)
@@ -973,7 +1006,7 @@ func deployScript(project, target string, number int, spec deploySpec, keep []st
 	p := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	p("set -euo pipefail")
 	if spec.Host == "local" {
-		p(`on_server() { bash -c "$1"; }`)
+		p(`on_server() { (cd && bash -c "$1"); } # start in the home directory, like ssh does`)
 	} else {
 		host, port, _ := strings.Cut(spec.Host, ":")
 		if port == "" {
@@ -1025,6 +1058,9 @@ func (s *Server) watchTags(every time.Duration) {
 			if p, err := s.loadProject(row["name"].(string)); err == nil && p.AutoTags != "" {
 				if err := s.checkTags(p); err != nil {
 					log.Printf("watch tags: %s: %v", p.Name, err)
+					s.tagErrors.Store(p.Name, err.Error())
+				} else {
+					s.tagErrors.Delete(p.Name)
 				}
 			}
 		}
@@ -1048,7 +1084,7 @@ func (s *Server) checkTags(p *Project) error {
 		before, known := old[key]
 		seen[key] = refs.Tags
 		for _, t := range refs.Tags { // highest version first
-			if ok, _ := path.Match(p.AutoTags, t); !ok {
+			if ok, _ := path.Match(p.AutoTags, t); !ok || !refRe.MatchString(t) {
 				continue
 			}
 			if matching[repo.Name] == "" {
@@ -1064,12 +1100,11 @@ func (s *Server) checkTags(p *Project) error {
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(rels, func(l release) bool { return l.Status != "failed" }) {
-			// Nothing to carry over yet: start every other repo at its latest tag.
-			for name, t := range matching {
-				if fresh[name] == "" {
-					fresh[name] = t
-				}
+		// A repo with nothing to carry over starts at its latest tag.
+		base := baseItems(rels)
+		for _, repo := range p.Repos {
+			if old, ok := base[repo.Name]; (!ok || old.Source != repo.Source) && fresh[repo.Name] == "" && matching[repo.Name] != "" {
+				fresh[repo.Name] = matching[repo.Name]
 			}
 		}
 		if _, _, err := s.createRelease(p, fresh, false, "auto"); err != nil {

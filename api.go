@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,8 +23,10 @@ type Server struct {
 	box     *Box
 	baseURL string
 
-	noAgent    bool   // no built-in agent, so no builds
-	buildCache string // Docker build cache limit, e.g. 20GB
+	noAgent    bool     // no built-in agent, so no builds
+	buildCache string   // Docker build cache limit, e.g. 20GB
+	tmpDir     string   // private scratch space, cleared on start
+	tagErrors  sync.Map // project -> why automatic builds are stuck
 }
 
 var scopeLevel = map[string]int{"read": 1, "operate": 2, "admin": 3}
@@ -557,6 +560,10 @@ func (s *Server) agentNext(w http.ResponseWriter, r *http.Request, c caller) {
 			log.Printf("claim: %v", err)
 		}
 		if item != nil {
+			if r.Context().Err() != nil { // the agent gave up while we prepared it
+				s.unclaim(item)
+				return
+			}
 			writeJSON(w, 200, item)
 			return
 		}
@@ -567,6 +574,16 @@ func (s *Server) agentNext(w http.ResponseWriter, r *http.Request, c caller) {
 		}
 	}
 	w.WriteHeader(204)
+}
+
+// unclaim puts work that never reached its agent back in the queue.
+func (s *Server) unclaim(it *WorkItem) {
+	if it.Kind == "task" {
+		s.db.Exec(`UPDATE runs SET status='queued', started='' WHERE id=? AND status='running'`, it.RunID)
+	}
+	s.db.Exec(`UPDATE work SET status='queued', agent=CASE WHEN EXISTS
+		(SELECT 1 FROM runs r WHERE r.id=work.ref AND work.kind='task' AND r.kind!='task') THEN ? ELSE '' END
+		WHERE id=? AND status='claimed'`, builtinAgent, it.ID)
 }
 
 // claim picks the oldest queued work item that fits its pool's capacity.

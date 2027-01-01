@@ -154,8 +154,9 @@ async function projectPage(name) {
     <details ${ready && p.servers.length ? '' : 'open'}><summary>Setup</summary>${setupHTML()}</details>`;
 }
 function liveHTML() {
-  const p = prj.project; if (!p.servers.length) return '';
-  return table([['Server', r=>`<b>${esc(r.target)}</b>`],
+  const p = prj.project, warn = prj.auto_error ? `<div class="note st-failed">Automatic builds are stuck: ${esc(prj.auto_error)}</div>` : '';
+  if (!p.servers.length) return warn;
+  return warn + table([['Server', r=>`<b>${esc(r.target)}</b>`],
     ['Live now', r=>{ const n = prj.live[r.target], l = prj.releases.find(x=>x.number===n); return n ? `<b>#${n}</b> ` + (l ? l.items.map(i=>`${esc(i.name)} ${ver(i)}`).join(' · ') : '') : '<span class="mut">nothing deployed yet</span>'; }],
     ['Last deploy', r=>{ const x = prj.deploys.find(y=>y.target===r.target); return x ? `<a href="#" data-log="${esc(x.id)}">#${x.release}</a> ${st(x.status)} <span class="mut">${t(x.finished||x.created)}</span>` : ''; }],
     ['', r=>r.auto ? '<span class="mut">deploys every build</span>' : '']], p.servers);
@@ -215,7 +216,7 @@ function watchProject(name) {
 async function refreshProject(name) {
   const d = await api('GET','/api/projects/'+encodeURIComponent(name));
   if (cur !== 'Projects/'+name || !$('#prels')) return;
-  Object.assign(prj, {releases: d.releases, deploys: d.deploys, live: d.live});
+  Object.assign(prj, {releases: d.releases, deploys: d.deploys, live: d.live, auto_error: d.auto_error});
   const set = (el, h) => { if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
   set($('#plive'), liveHTML()); set($('#prels'), releasesHTML());
 }

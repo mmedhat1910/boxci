@@ -66,7 +66,15 @@ func serverCmd(args []string) {
 	buildCache := fs.String("build-cache", "20GB", "trim this box's Docker build cache to this size before each release build (\"\" = never)")
 	fs.Parse(args)
 
-	os.MkdirAll(*data, 0o700)
+	// Scripts change directory, so paths handed to them must be absolute.
+	if abs, err := filepath.Abs(*data); err == nil {
+		*data = abs
+	}
+	tmp := filepath.Join(*data, "tmp")
+	os.RemoveAll(tmp) // a crash can leave run files (including keys) behind
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		log.Fatal(err)
+	}
 	db, err := openDB(filepath.Join(*data, "boxci.db"))
 	if err != nil {
 		log.Fatal(err)
@@ -75,7 +83,7 @@ func serverCmd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &Server{db: db, box: box, baseURL: strings.TrimRight(*base, "/"), noAgent: *noAgent, buildCache: *buildCache}
+	s := &Server{db: db, box: box, baseURL: strings.TrimRight(*base, "/"), noAgent: *noAgent, buildCache: *buildCache, tmpDir: tmp}
 
 	// First start: mint an admin token and show it once.
 	var n int
@@ -100,10 +108,6 @@ func serverCmd(args []string) {
 		// like a remote one. Its token is per-process and never persisted.
 		db.Exec(`DELETE FROM tokens WHERE name='builtin-agent'`)
 		tok, _ := s.insertToken(builtinAgent, "agent")
-		// A crash can leave run files (including keys) behind.
-		tmp := filepath.Join(*data, "tmp")
-		os.RemoveAll(tmp)
-		os.MkdirAll(tmp, 0o700)
 		local := "http://127.0.0.1" + (*addr)[strings.LastIndex(*addr, ":"):]
 		go func() {
 			time.Sleep(300 * time.Millisecond)

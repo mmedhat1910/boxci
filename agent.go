@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -237,6 +238,12 @@ func (a *Agent) runTask(it WorkItem) {
 	pw.Close()
 	<-done
 	ticker.Stop()
+	if errors.Is(err, exec.ErrWaitDelay) { // the script itself succeeded
+		err = nil
+		mu.Lock()
+		buf.WriteString("boxci: a background process is still running; its later output is not shown\n")
+		mu.Unlock()
+	}
 	if err != nil {
 		exit = 1
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() > 0 {

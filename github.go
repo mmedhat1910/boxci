@@ -24,6 +24,8 @@ import (
 
 const ghAPI = "https://api.github.com"
 
+var ghClient = &http.Client{Timeout: 15 * time.Second}
+
 // ---- GitHub App manifest wizard ----
 
 func (s *Server) githubStatus(w http.ResponseWriter, r *http.Request, c caller) {
@@ -106,7 +108,7 @@ func ghDo(method, url, auth string, body, out any) error {
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ghClient.Do(req)
 	if err != nil {
 		return err
 	}
