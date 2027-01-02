@@ -4,9 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>boxci</title>
+<script>
+// Runs before the first paint, so a saved theme doesn't flash the other one.
+function setTheme(v) { if (v === 'light' || v === 'dark') document.documentElement.dataset.theme = v; else delete document.documentElement.dataset.theme; }
+try { setTheme(localStorage.getItem('theme')); } catch (e) {}
+</script>
 <style>
-  :root { --bg:#fafaf9; --fg:#1c1917; --mut:#78716c; --line:#e7e5e4; --card:#fff; --acc:#2563eb; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#e7e5e4; --mut:#a8a29e; --line:#292524; --card:#1c1917; --acc:#60a5fa; --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; } }
+  /* light-dark() picks by color-scheme: the system's choice unless data-theme forces one. */
+  :root { color-scheme:light dark;
+    --bg:light-dark(#fafaf9,#111); --fg:light-dark(#1c1917,#e7e5e4); --mut:light-dark(#78716c,#a8a29e); --line:light-dark(#e7e5e4,#292524); --card:light-dark(#fff,#1c1917);
+    --acc:light-dark(#2563eb,#60a5fa); --ok:light-dark(#15803d,#4ade80); --bad:light-dark(#b91c1c,#f87171); --warn:light-dark(#b45309,#fbbf24); }
+  :root[data-theme=light] { color-scheme:light; } :root[data-theme=dark] { color-scheme:dark; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--fg); }
   header { display:flex; gap:16px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
@@ -35,7 +43,8 @@
 </style>
 </head>
 <body>
-<header><b>boxci</b><nav id="nav"></nav><span class="mut" id="who" style="margin-left:auto"></span></header>
+<header><b>boxci</b><nav id="nav"></nav><span class="mut" id="who" style="margin-left:auto"></span>
+  <select id="theme" aria-label="Theme" title="Theme"><option value="">System</option><option value="light">Light</option><option value="dark">Dark</option></select></header>
 <main id="app"></main>
 <script>
 const $ = s => document.querySelector(s);
@@ -255,6 +264,9 @@ async function projectClick(d) {
   if (d.rmserver && confirm(`Remove ${d.rmserver} from this project? What runs there keeps running.`)) await saveProject(p=>{ p.servers = p.servers.filter(r=>r.target!==d.rmserver); });
   if (d.rmproject && confirm(`Delete ${d.rmproject}, its release list and its images on this box? Your servers keep running what they have.`)) { await api('DELETE','/api/projects/'+encodeURIComponent(d.rmproject)); location.hash = 'Projects'; }
 }
+
+$('#theme').value = document.documentElement.dataset.theme || '';
+$('#theme').onchange = e => { setTheme(e.target.value); try { localStorage.setItem('theme', e.target.value); } catch (e) {} };
 
 let cur = location.hash.slice(1) || 'Projects';
 async function render() {
