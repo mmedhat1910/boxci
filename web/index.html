@@ -26,10 +26,12 @@
   pre { background:var(--card); border:1px solid var(--line); padding:10px; overflow:auto; max-height:420px; font-size:12px; white-space:pre-wrap; word-break:break-all; }
   code { font-family:ui-monospace, monospace; font-size:12px; word-break:break-all; }
   .st-succeeded,.st-success,.st-completed { color:var(--ok); } .st-failed,.st-failure,.st-rejected { color:var(--bad); }
+  .st-superseded { color:var(--mut); }
   .st-pending_approval,.st-queued,.st-running,.st-in_progress { color:var(--warn); }
   .mut { color:var(--mut); } h3 { margin:18px 0 8px; font-size:14px; }
   .note { background:var(--card); border:1px solid var(--line); padding:10px; margin-bottom:16px; }
-  .wrap { overflow-x:auto; }
+  label.row { flex-direction:row; gap:4px; align-items:center; } details { margin-top:18px; } summary { cursor:pointer; font-weight:600; }
+  a { color:var(--acc); } .wrap { overflow-x:auto; }
 </style>
 </head>
 <body>
@@ -55,6 +57,13 @@ function table(cols, rows, extra) {
 function formVals(f) { return Object.fromEntries(new FormData(f).entries()); }
 
 const pages = {
+  async Projects(name) {
+    if (name) return projectPage(name);
+    const ps = await api('GET','/api/projects');
+    return `<form data-act="newproject"><label>New project<input name="name" required placeholder="shop" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="lowercase letters, digits and dashes"></label><button class="p">Create project</button></form>
+      <p class="mut">A project groups the repos of one product. Build them here from a tag or commit, then copy the same images to your servers.</p>` +
+      table([['Project', r=>`<a href="#Projects/${esc(r.name)}"><b>${esc(r.name)}</b></a>`], ['Repos', r=>esc(r.repos.map(x=>x.name).join(', '))], ['Servers', r=>esc(r.servers.map(x=>x.target).join(', '))], ['Builds new tags', r=>r.auto_tags?`<code>${esc(r.auto_tags)}</code>`:'']], ps);
+  },
   async Jobs() {
     const [jobs, m] = await Promise.all([api('GET','/api/jobs'), api('GET','/api/metrics')]);
     return `<div class="note">Last 24h — jobs: ${esc(JSON.stringify(m.jobs_24h_by_status))} · runners busy: ${esc(JSON.stringify(m.runners_by_pool))} · queued: ${esc(JSON.stringify(m.queued_work))}</div>` +
@@ -82,7 +91,7 @@ const pages = {
       table([['Task', r=>`<b>${esc(r.name)}</b>`], ['Target', r=>esc(r.target)], ['Secrets', r=>esc(JSON.parse(r.secrets).join(', '))], ['Script', r=>`<code>${esc(r.script.slice(0,160))}</code>`]],
         tasks, r=>`<button class="p" data-run="${esc(r.name)}">Run</button> <button data-del="/api/tasks/${encodeURIComponent(r.name)}">Delete</button>`) +
       `<h3>Run history</h3>` +
-      table([['Run', r=>`<a data-log="${esc(r.id)}" href="#">${esc(r.id)}</a>`], ['Task', r=>esc(r.task)], ['Target', r=>esc(r.target)], ['Status', r=>st(r.status)],
+      table([['Run', r=>`<a data-log="${esc(r.id)}" href="#">${esc(r.id)}</a>`], ['Task', r=>r.project?`<a href="#Projects/${esc(r.project)}">${esc(r.task)}</a>`:esc(r.task)], ['Target', r=>esc(r.target)], ['Status', r=>st(r.status)],
         ['Exit', r=>esc(r.exit_code)], ['By', r=>esc(r.triggered_by)], ['Created', r=>t(r.created)]],
         runs, r=> r.status==='pending_approval' ? `<button class="p" data-approve="${esc(r.id)}">Approve</button> <button data-reject="${esc(r.id)}">Reject</button>` : '') +
       `<div id="log"></div>`;
@@ -128,18 +137,139 @@ const pages = {
   },
 };
 
-let cur = location.hash.slice(1) || 'Jobs';
-async function render() {
-  $('#nav').innerHTML = Object.keys(pages).map(p=>`<a class="${p===cur?'on':''}" href="#${p}">${p}</a>`).join('');
-  try { $('#app').innerHTML = await pages[cur](); } catch (e) {}
+// ---- projects ----
+const ver = i => esc(i.ref) + (i.commit && !i.commit.startsWith(i.ref) ? ` <span class="mut">${esc(i.commit.slice(0,7))}</span>` : '');
+const mb = n => n ? Math.round(n/1e6)+' MB' : '';
+let prj, prjTimer;
+async function projectPage(name) {
+  const [d, targets, keys] = await Promise.all([api('GET','/api/projects/'+encodeURIComponent(name)), api('GET','/api/targets'), api('GET','/api/ssh-keys')]);
+  prj = d; prj.targets = targets; prj.keys = keys;
+  setTimeout(() => { loadRefs(name); watchProject(name); });
+  const p = d.project, ready = p.repos.length > 0;
+  return `<p><a href="#Projects">Projects</a> / <b>${esc(name)}</b></p><div id="plive">${liveHTML()}</div>` +
+    (ready ? `<h3>New release</h3><form data-act="release">${p.repos.map(r=>`<label>${esc(r.name)}<input name="${esc(r.name)}" list="refs-${esc(r.name)}" autocomplete="off" placeholder="tag, branch or commit"><datalist id="refs-${esc(r.name)}"></datalist></label>`).join('')}
+      <label class="row"><input type="checkbox" name="_fresh"> rebuild without cache</label><button class="p">Build release</button></form>
+      <p class="mut" id="refnote">Leave a repo empty to keep the version it has in the latest release.</p>` : `<div class="note">Add your repos and servers below to build the first release.</div>`) +
+    `<div id="log"></div><h3>Releases</h3><div id="prels">${releasesHTML()}</div>
+    <details ${ready && p.servers.length ? '' : 'open'}><summary>Setup</summary>${setupHTML()}</details>`;
 }
-window.onhashchange = () => { cur = location.hash.slice(1) || 'Jobs'; render(); };
+function liveHTML() {
+  const p = prj.project, warn = prj.auto_error ? `<div class="note st-failed">Automatic builds are stuck: ${esc(prj.auto_error)}</div>` : '';
+  if (!p.servers.length) return warn;
+  return warn + table([['Server', r=>`<b>${esc(r.target)}</b>`],
+    ['Live now', r=>{ const n = prj.live[r.target], l = prj.releases.find(x=>x.number===n); return n ? `<b>#${n}</b> ` + (l ? l.items.map(i=>`${esc(i.name)} ${ver(i)}`).join(' · ') : '') : '<span class="mut">nothing deployed yet</span>'; }],
+    ['Last deploy', r=>{ const x = prj.deploys.find(y=>y.target===r.target); return x ? `<a href="#" data-log="${esc(x.id)}">#${x.release}</a> ${st(x.status)} <span class="mut">${t(x.finished||x.created)}</span>` : ''; }],
+    ['', r=>r.auto ? '<span class="mut">deploys every build</span>' : '']], p.servers);
+}
+function releasesHTML() {
+  const p = prj.project;
+  return table([['#', r=>`<b>${r.number}</b>`], ['Versions', r=>r.items.map(i=>`<div>${esc(i.name)} ${ver(i)} <span class="mut">${mb(i.size)}</span></div>`).join('')],
+    ['Build', r=>`<a href="#" data-log="${esc(r.run_id)}">${st(r.status)}</a>${r.pruned?' <span class="mut">cleaned up</span>':''}<div class="mut">${t(r.created)} by ${esc(r.triggered_by)}</div>`],
+    ['Live on', r=>p.servers.filter(v=>prj.live[v.target]===r.number).map(v=>`<span class="st-succeeded">${esc(v.target)}</span>`).join(', ')]],
+    prj.releases, r=>{
+      if (['queued','running'].includes(r.status)) return '';
+      if (r.status !== 'succeeded' || r.pruned) return `<button data-rebuild="${r.number}">Build again</button>`;
+      return p.servers.map(v=>{
+        const x = prj.deploys.find(y=>y.target===v.target && y.release===r.number && ['queued','running','pending_approval'].includes(y.status));
+        if (x && x.status === 'pending_approval') return `<span class="mut">${esc(v.target)}:</span> <button class="p" data-approve="${esc(x.id)}">Approve deploy</button> <button data-reject="${esc(x.id)}">Reject</button>`;
+        if (x) return `<a href="#" data-log="${esc(x.id)}">deploying to ${esc(v.target)}…</a>`;
+        return `<button data-deploy="${r.number}" data-target="${esc(v.target)}">${prj.live[v.target]===r.number?'Redeploy':'Deploy'} to ${esc(v.target)}</button>`;
+      }).join(' ');
+    });
+}
+function setupHTML() {
+  const p = prj.project, keyOpts = `<option value="">GitHub App / public</option>${prj.keys.map(k=>`<option>${esc(k.name)}</option>`).join('')}`;
+  const free = prj.targets.filter(g=>!p.servers.some(v=>v.target===g.name));
+  return `<h3>Repos</h3>` + table([['Name', r=>`<b>${esc(r.name)}</b>`], ['Repo', r=>`<code>${esc(r.source)}</code>`], ['Access', r=>esc(r.ssh_key || 'GitHub App / public')], ['Dockerfile', r=>`<code>${esc(r.dockerfile)}</code>`],
+      ['Build args and secrets', r=>esc([...(r.build_args||[]), ...(r.build_secrets||[])].join(', '))], ['Image for your compose file', r=>`<code>boxci/${esc(p.name)}/${esc(r.name)}:live</code>`]],
+      p.repos, r=>`<button data-editrepo="${esc(r.name)}">Edit</button> <button data-rmrepo="${esc(r.name)}">Remove</button>`) +
+    `<form data-act="addrepo"><label>Name<input name="name" required placeholder="api" pattern="[a-z0-9]+(-[a-z0-9]+)*"></label><label>Repo<input name="source" required size="26" placeholder="owner/name or git URL"></label>
+      <label>SSH deploy key<select name="ssh_key">${keyOpts}</select></label><label>Build folder<input name="context" placeholder="." style="width:90px"></label><label>Dockerfile<input name="dockerfile" placeholder="Dockerfile" style="width:120px"></label>
+      <label>Build args, one per line<textarea name="build_args" placeholder="KEY=value" style="min-width:180px;min-height:34px"></textarea></label><label>Build secrets (comma separated)<input name="build_secrets" placeholder="NPM_TOKEN"></label><button class="p">Save repo</button></form>
+    <h3>Servers</h3>` + table([['Target', r=>`<b>${esc(r.target)}</b>`], ['Folder', r=>`<code>${esc(r.dir)}</code>`], ['Start command', r=>`<code>${esc(r.script)}</code>`], ['Automatic', r=>r.auto?'every build':'']],
+      p.servers, r=>`<button data-editserver="${esc(r.target)}">Edit</button> <button data-rmserver="${esc(r.target)}">Remove</button>`) +
+    `<form data-act="addserver"><label>Target<select name="target" required>${[...free, ...p.servers.map(v=>({name:v.target}))].map(g=>`<option>${esc(g.name)}</option>`).join('')}</select></label><label>Folder with docker-compose.yml<input name="dir" required size="24" placeholder="/srv/shop"></label>
+      <label>Start command<textarea name="script" placeholder="docker compose up -d" style="min-width:240px;min-height:34px"></textarea></label><label class="row"><input type="checkbox" name="auto"> deploy every build</label><button class="p">Save server</button></form>
+    ${prj.targets.length ? '' : '<p class="mut">Add your servers in the <a href="#Targets">Targets</a> tab first.</p>'}
+    <h3>Options</h3><form data-act="projectopts"><label>Build new tags matching<input name="auto_tags" value="${esc(p.auto_tags)}" placeholder="v* (empty = off)"></label>
+      <label>Builds to keep here<input name="keep" type="number" min="1" value="${esc(p.keep)}" style="width:80px"></label><button class="p">Save</button><button type="button" data-rmproject="${esc(p.name)}">Delete project</button></form>`;
+}
+async function loadRefs(name) {
+  if (!prj.project.repos.length) return;
+  const refs = await api('GET',`/api/projects/${encodeURIComponent(name)}/refs`), bad = [];
+  for (const [repo, r] of Object.entries(refs)) {
+    const el = document.getElementById('refs-'+repo); if (!el) continue;
+    if (r.error) { bad.push(r.error); continue; }
+    (prj.tags ||= {})[repo] = r.tags; el.innerHTML = [...r.tags.slice(0,100), ...r.branches].map(x=>`<option value="${esc(x)}">`).join('');
+  }
+  if (bad.length && $('#refnote')) $('#refnote').innerHTML = bad.map(b=>`<span class="st-failed">${esc(b)}</span>`).join('<br>');
+}
+// Refresh only the tables, so half-filled forms survive.
+function watchProject(name) {
+  clearTimeout(prjTimer);
+  prjTimer = setTimeout(async () => {
+    if (cur !== 'Projects/'+name || !$('#prels')) return;
+    try { await refreshProject(name); } catch (e) { return; }
+    watchProject(name);
+  }, 3000);
+}
+async function refreshProject(name) {
+  const d = await api('GET','/api/projects/'+encodeURIComponent(name));
+  if (cur !== 'Projects/'+name || !$('#prels')) return;
+  Object.assign(prj, {releases: d.releases, deploys: d.deploys, live: d.live, auto_error: d.auto_error});
+  const set = (el, h) => { if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
+  set($('#plive'), liveHTML()); set($('#prels'), releasesHTML());
+}
+async function saveProject(change) {
+  const p = structuredClone(prj.project); change(p);
+  await api('PUT','/api/projects/'+encodeURIComponent(p.name), p); await render(); const s = $('details'); if (s) s.open = true;
+}
+const put = (list, key, v) => { const i = list.findIndex(x=>x[key]===v[key]); if (i<0) list.push(v); else list[i] = v; };
+const words = s => s.split(',').map(x=>x.trim()).filter(Boolean);
+async function projectSubmit(act, v) {
+  if (act === 'newproject') { await api('PUT','/api/projects/'+encodeURIComponent(v.name), {}); location.hash = 'Projects/'+v.name; }
+  if (act === 'addrepo') await saveProject(p=>put(p.repos, 'name', {...v, build_args: v.build_args.split('\n').map(x=>x.trim()).filter(Boolean), build_secrets: words(v.build_secrets)}));
+  if (act === 'addserver') await saveProject(p=>put(p.servers, 'target', {...v, auto: !!v.auto}));
+  if (act === 'projectopts') await saveProject(p=>{ p.auto_tags = v.auto_tags.trim(); p.keep = +v.keep; });
+  if (act === 'release') { const {_fresh, ...refs} = v; await startRelease(refs, !!_fresh); }
+}
+async function startRelease(refs, fresh) {
+  const r = await api('POST',`/api/projects/${encodeURIComponent(prj.project.name)}/releases`, {refs, fresh}); await render(); showLog(r.run_id);
+}
+function fill(act, v) {
+  const f = $(`form[data-act="${act}"]`);
+  for (const [k, x] of Object.entries(v)) { const el = f.elements[k]; if (!el) continue; if (el.type === 'checkbox') el.checked = x; else el.value = Array.isArray(x) ? x.join(k==='build_args'?'\n':',') : (x ?? ''); }
+  f.scrollIntoView({block:'center'});
+}
+async function projectClick(d) {
+  if (d.deploy) {
+    const g = prj.targets.find(x=>x.name===d.target);
+    if (!confirm(`Deploy release #${d.deploy} to ${d.target}?` + (g && g.protected ? '\n\nThis server is protected. Your click approves the deploy.' : ''))) return;
+    const r = await api('POST',`/api/projects/${encodeURIComponent(prj.project.name)}/releases/${d.deploy}/deploy`, {target: d.target}); await render(); showLog(r.id);
+  }
+  if (d.rebuild) { const l = prj.releases.find(x=>x.number===+d.rebuild); const names = prj.project.repos.map(r=>r.name);
+    await startRelease(Object.fromEntries(l.items.filter(i=>names.includes(i.name)).map(i=>[i.name, (prj.tags?.[i.name]||[]).includes(i.ref) ? i.ref : i.commit || i.ref])), false); }
+  if (d.editrepo) fill('addrepo', prj.project.repos.find(r=>r.name===d.editrepo));
+  if (d.rmrepo && confirm(`Remove ${d.rmrepo} from this project?`)) await saveProject(p=>{ p.repos = p.repos.filter(r=>r.name!==d.rmrepo); });
+  if (d.editserver) fill('addserver', prj.project.servers.find(r=>r.target===d.editserver));
+  if (d.rmserver && confirm(`Remove ${d.rmserver} from this project? What runs there keeps running.`)) await saveProject(p=>{ p.servers = p.servers.filter(r=>r.target!==d.rmserver); });
+  if (d.rmproject && confirm(`Delete ${d.rmproject}, its release list and its images on this box? Your servers keep running what they have.`)) { await api('DELETE','/api/projects/'+encodeURIComponent(d.rmproject)); location.hash = 'Projects'; }
+}
+
+let cur = location.hash.slice(1) || 'Projects';
+async function render() {
+  const [page, arg] = cur.split('/');
+  $('#nav').innerHTML = Object.keys(pages).map(p=>`<a class="${p===page?'on':''}" href="#${p}">${p}</a>`).join('');
+  try { $('#app').innerHTML = await pages[page](arg); } catch (e) {}
+}
+window.onhashchange = () => { cur = location.hash.slice(1) || 'Projects'; render(); };
 
 document.addEventListener('submit', async e => {
   const f = e.target, act = f.dataset.act;
   if (f.id === 'ghform') { const o = $('#ghorg').value.trim(); if (o) f.action = f.action.replace('/settings/apps/new', `/organizations/${encodeURIComponent(o)}/settings/apps/new`); return; }
   if (!act) return;
   e.preventDefault(); const v = formVals(f);
+  if (['newproject','addrepo','addserver','projectopts','release'].includes(act)) return projectSubmit(act, v);
   if (act === 'pool') await api('POST','/api/pools', {...v, max_runners: +v.max_runners});
   if (act === 'task') await api('POST','/api/tasks', {...v, secrets: v.secrets.split(',').map(s=>s.trim()).filter(Boolean)});
   if (act === 'target') await api('POST','/api/targets', {...v, protected: !!v.protected});
@@ -150,20 +280,22 @@ document.addEventListener('submit', async e => {
   render();
 });
 document.addEventListener('click', async e => {
-  const d = e.target.dataset; if (!d) return;
+  const el = e.target.closest('[data-log]') || e.target, d = el.dataset; if (!d) return;
+  if (d.log) e.preventDefault();
+  await projectClick(d);
   if (d.del) { if (confirm('Delete?')) { await api('DELETE', d.del); render(); } }
   if (d.scale) { const n = prompt('Max runners for '+d.scale, d.max); if (n!==null) { await api('POST',`/api/pools/${encodeURIComponent(d.scale)}/scale`, {max_runners:+n}); render(); } }
   if (d.run) { const r = await api('POST',`/api/tasks/${encodeURIComponent(d.run)}/run`); await render(); if (r.status!=='pending_approval') showLog(r.id); }
   if (d.approve) { await api('POST',`/api/runs/${d.approve}/approve`); await render(); showLog(d.approve); }
   if (d.reject) { await api('POST',`/api/runs/${d.reject}/reject`); render(); }
-  if (d.log) { e.preventDefault(); showLog(d.log); }
+  if (d.log) showLog(d.log);
 });
 let logTimer;
 async function showLog(id) {
   clearTimeout(logTimer);
   const r = await api('GET','/api/runs/'+id); const el = $('#log'); if (!el) return;
   el.innerHTML = `<h3>Run ${esc(id)} — ${st(r.status)}</h3><pre>${esc(r.log) || '<span class="mut">(no output yet)</span>'}</pre>`;
-  if (['queued','running'].includes(r.status)) logTimer = setTimeout(()=>showLog(id), 1500); else if (r.status !== 'pending_approval') render().then(()=>{ const l=$('#log'); if(l) l.innerHTML = el.innerHTML; });
+  if (['queued','running'].includes(r.status)) logTimer = setTimeout(()=>showLog(id), 1500); else if (cur.startsWith('Projects/')) refreshProject(cur.split('/')[1]); else if (r.status !== 'pending_approval') render().then(()=>{ const l=$('#log'); if(l) l.innerHTML = el.innerHTML; });
 }
 function showLogin() {
   $('#nav').innerHTML = ''; $('#who').textContent = '';

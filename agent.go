@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +24,7 @@ import (
 // control plane can live anywhere (same box today, cloud later).
 type Agent struct {
 	Server, Token, CacheDir string
+	TmpDir                  string // per-run scratch space, may hold keys; "" = system default
 	Capacity                int
 }
 
@@ -108,13 +111,36 @@ func safeName(s string) string {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// taskGroups holds the process groups of running tasks. They are outside our own
+// group, so Ctrl+C or a service stop has to end them explicitly.
+var taskGroups sync.Map
+
+func killTasks() {
+	taskGroups.Range(func(pid, _ any) bool {
+		syscall.Kill(-pid.(int), syscall.SIGKILL)
+		return true
+	})
+}
+
 func (a *Agent) runTask(it WorkItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	var cmd *exec.Cmd
+	tmp, err := os.MkdirTemp(a.TmpDir, "boxci-run-*") // 0700
+	if err != nil {
+		a.finish(it.RunID, "boxci: "+err.Error()+"\n", 1)
+		return
+	}
+	defer os.RemoveAll(tmp)
+	for name, content := range it.Files {
+		if err := os.WriteFile(filepath.Join(tmp, safeName(name)), []byte(content), 0o600); err != nil {
+			a.finish(it.RunID, "boxci: "+err.Error()+"\n", 1)
+			return
+		}
+	}
 	if it.Host == "local" {
 		cmd = exec.CommandContext(ctx, "bash", "-c", it.Script)
-		cmd.Env = os.Environ()
+		cmd.Env = append(os.Environ(), "BOXCI_TMP="+tmp, "BOXCI_WORK="+a.CacheDir)
 		for k, v := range it.Env {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -141,6 +167,11 @@ func (a *Agent) runTask(it WorkItem) {
 			"-o", "StrictHostKeyChecking=accept-new", "-o", "IdentitiesOnly=yes", host, "bash -s")
 		cmd.Stdin = strings.NewReader(stdin.String())
 	}
+
+	// On timeout stop everything the script started, not just the shell.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Second
 
 	// Redact secret values (longest first) from everything we send back.
 	var secrets []string
@@ -201,10 +232,18 @@ func (a *Agent) runTask(it WorkItem) {
 		a.finish(it.RunID, "boxci: "+err.Error()+"\n", 127)
 		return
 	}
-	err := cmd.Wait()
+	taskGroups.Store(cmd.Process.Pid, true)
+	err = cmd.Wait()
+	taskGroups.Delete(cmd.Process.Pid)
 	pw.Close()
 	<-done
 	ticker.Stop()
+	if errors.Is(err, exec.ErrWaitDelay) { // the script itself succeeded
+		err = nil
+		mu.Lock()
+		buf.WriteString("boxci: a background process is still running; its later output is not shown\n")
+		mu.Unlock()
+	}
 	if err != nil {
 		exit = 1
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() > 0 {
@@ -217,7 +256,8 @@ func (a *Agent) runTask(it WorkItem) {
 		}
 	}
 	flush()
-	a.finish(it.RunID, "", exit)
+	result, _ := os.ReadFile(filepath.Join(tmp, "result")) // what a build produced
+	a.call("POST", "/api/agent/runs/"+it.RunID+"/finish", map[string]any{"exit_code": exit, "result": string(result)}, nil)
 }
 
 func (a *Agent) finish(runID, msg string, code int) {
