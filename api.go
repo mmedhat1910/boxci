@@ -18,6 +18,9 @@ import (
 //go:embed web/index.html
 var dashboardHTML []byte
 
+//go:embed web/favicon.ico
+var favicon []byte
+
 type Server struct {
 	db      *sql.DB
 	box     *Box
@@ -107,6 +110,11 @@ func (s *Server) routes() http.Handler {
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(dashboardHTML)
+	})
+	m.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "max-age=86400")
+		w.Write(favicon)
 	})
 	m.HandleFunc("POST /api/login", s.login)
 	m.HandleFunc("POST /api/logout", func(w http.ResponseWriter, r *http.Request) {

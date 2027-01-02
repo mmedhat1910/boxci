@@ -4,22 +4,36 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>boxci</title>
+<link rel="icon" href="/favicon.ico?v=2">
+<script>
+// Runs before the first paint, so a saved theme doesn't flash the other one.
+function setTheme(v) { if (v === 'light' || v === 'dark') document.documentElement.dataset.theme = v; else delete document.documentElement.dataset.theme; }
+try { setTheme(localStorage.getItem('theme')); } catch (e) {}
+</script>
 <style>
-  :root { --bg:#fafaf9; --fg:#1c1917; --mut:#78716c; --line:#e7e5e4; --card:#fff; --acc:#2563eb; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#e7e5e4; --mut:#a8a29e; --line:#292524; --card:#1c1917; --acc:#60a5fa; --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; } }
+  /* light-dark() picks by color-scheme: the system's choice unless data-theme forces one. */
+  :root { color-scheme:light dark;
+    --bg:light-dark(#fafaf9,#111); --fg:light-dark(#1c1917,#e7e5e4); --mut:light-dark(#78716c,#a8a29e); --line:light-dark(#e7e5e4,#292524); --card:light-dark(#fff,#1c1917);
+    --acc:light-dark(#2563eb,#60a5fa); --ok:light-dark(#15803d,#4ade80); --bad:light-dark(#b91c1c,#f87171); --warn:light-dark(#b45309,#fbbf24); }
+  :root[data-theme=light] { color-scheme:light; } :root[data-theme=dark] { color-scheme:dark; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; gap:16px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
-  header b { font-size:16px; margin-right:8px; }
-  nav a { color:var(--mut); text-decoration:none; margin-right:12px; cursor:pointer; }
-  nav a.on { color:var(--fg); font-weight:600; }
+  #side { position:fixed; inset:0 auto 0 0; width:208px; z-index:2; display:flex; flex-direction:column; overflow-y:auto; padding:14px 10px; background:var(--card); border-right:1px solid var(--line); }
+  .logo { display:flex; align-items:center; gap:6px; font-size:18px; font-weight:700; } .logo svg { width:44px; height:44px; flex:none; }
+  #logo .box { stroke:light-dark(#15131f,#f5f4fa); } #logo .ci { stroke:light-dark(#4331b8,#9a8cff); }
+  #side .logo { padding:0 4px 10px; } #bar .logo { margin-left:auto; } #login .logo { width:100%; }
+  nav a { display:block; padding:6px 10px; border-radius:6px; color:var(--fg); text-decoration:none; }
+  nav a:hover { background:var(--bg); } nav a.on { background:color-mix(in srgb, var(--acc) 14%, transparent); color:var(--acc); font-weight:600; }
+  nav div { margin:16px 10px 4px; font-size:12px; color:var(--mut); }
+  #foot { margin-top:auto; padding:16px 10px 0; display:flex; flex-direction:column; gap:8px; font-size:12px; overflow-wrap:anywhere; }
+  #bar { display:none; } body.in { padding-left:208px; } body:not(.in) #side { display:none; }
   main { padding:16px; max-width:1100px; margin:0 auto; }
   table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); margin-bottom:16px; }
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; font-size:13px; }
   th { color:var(--mut); font-weight:500; }
   form { background:var(--card); border:1px solid var(--line); padding:12px; margin-bottom:16px; display:flex; gap:8px; flex-wrap:wrap; align-items:end; }
-  label { display:flex; flex-direction:column; font-size:12px; color:var(--mut); gap:2px; }
-  input, textarea, select { font:inherit; padding:5px 7px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:4px; }
+  label { display:flex; max-width:100%; flex-direction:column; font-size:12px; color:var(--mut); gap:2px; }
+  input, textarea, select { font:inherit; padding:5px 7px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:4px; max-width:100%; }
   textarea { min-width:320px; min-height:70px; font-family:ui-monospace, monospace; font-size:12px; }
   button { font:inherit; padding:5px 10px; border-radius:4px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
   button.p { background:var(--acc); border-color:var(--acc); color:#fff; }
@@ -32,10 +46,32 @@
   .note { background:var(--card); border:1px solid var(--line); padding:10px; margin-bottom:16px; }
   label.row { flex-direction:row; gap:4px; align-items:center; } details { margin-top:18px; } summary { cursor:pointer; font-weight:600; }
   a { color:var(--acc); } .wrap { overflow-x:auto; }
+  #log { scroll-margin:70px; }
+  #log .head { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; margin:18px 0 8px; } #log h3 { margin:0; } #log .head button { margin-left:auto; }
+  #log .steps { display:flex; flex-wrap:wrap; gap:2px 14px; font-size:13px; margin-bottom:8px; }
+  #log .why { border:1px solid var(--bad); background:var(--card); padding:10px; margin-bottom:8px; } #log .why pre { border:0; padding:0; margin:6px 0 0; max-height:220px; }
+  #log .box { position:relative; } #log .box pre { margin:0; overflow-wrap:anywhere; word-break:normal; } #log .end { position:absolute; right:16px; bottom:12px; }
+  [hidden] { display:none !important; }
+  /* Phones: the sidebar slides in over the page. */
+  @media (max-width:760px) {
+    body.in { padding-left:0; }
+    body.in #bar { display:flex; align-items:center; gap:10px; position:sticky; top:0; z-index:1; padding:8px 16px; background:var(--card); border-bottom:1px solid var(--line); }
+    #bar button { min-width:44px; min-height:44px; margin-left:-10px; border:0; font-size:20px; line-height:1; }
+    #side { width:min(260px, 80vw); visibility:hidden; transform:translateX(-100%); transition:transform .15s, visibility .15s; }
+    nav a { padding:10px; }
+    body.open #side { visibility:visible; transform:none; box-shadow:0 0 0 100vmax rgb(0 0 0 / .45); }
+  }
+  @media (prefers-reduced-motion:reduce) { #side { transition:none !important; } }
 </style>
 </head>
 <body>
-<header><b>boxci</b><nav id="nav"></nav><span class="mut" id="who" style="margin-left:auto"></span></header>
+<svg hidden><symbol id="logo" viewBox="24 24 464 464" fill="none">
+  <path class="box" d="M256 88 401.5 172 256 256 110.5 172ZM110.5 172V340L256 424V256" stroke-width="24" stroke-linejoin="round" stroke-linecap="round"/>
+  <path class="ci" transform="matrix(.866 -.5 0 1 256 256) translate(52 66) scale(.8)" d="M98 82A29 33 0 1 0 98 120M120 68H160M140 68V134M120 134H160" stroke-width="19"/>
+</symbol></svg>
+<header id="bar"><button id="menu" aria-label="Menu" aria-expanded="false" aria-controls="side">☰</button><b id="where"></b><span class="logo"><svg aria-hidden="true"><use href="#logo"/></svg></span></header>
+<aside id="side"><div class="logo"><svg aria-hidden="true"><use href="#logo"/></svg>boxci</div><nav id="nav" aria-label="Main"></nav>
+  <div id="foot"><select id="theme" aria-label="Theme" title="Theme"><option value="">System theme</option><option value="light">Light</option><option value="dark">Dark</option></select><span class="mut" id="who"></span></div></aside>
 <main id="app"></main>
 <script>
 const $ = s => document.querySelector(s);
@@ -256,10 +292,22 @@ async function projectClick(d) {
   if (d.rmproject && confirm(`Delete ${d.rmproject}, its release list and its images on this box? Your servers keep running what they have.`)) { await api('DELETE','/api/projects/'+encodeURIComponent(d.rmproject)); location.hash = 'Projects'; }
 }
 
+$('#theme').value = document.documentElement.dataset.theme || '';
+$('#theme').onchange = e => { setTheme(e.target.value); try { localStorage.setItem('theme', e.target.value); } catch (e) {} };
+
+// ---- sidebar ----
+const menu = [['', ['Projects']], ['Deploys', ['Targets','Tasks']], ['Runners', ['Jobs','Pools']], ['Settings', ['Secrets','GitHub','Tokens','Audit']]];
+$('#nav').innerHTML = menu.map(([g, ps])=>(g ? `<div>${g}</div>` : '') + ps.map(p=>`<a href="#${p}">${p}</a>`).join('')).join('');
+function openMenu(on) { document.body.classList.toggle('open', on); $('#menu').setAttribute('aria-expanded', on); }
+$('#menu').onclick = () => { openMenu(true); $('#nav a').focus(); };
+document.addEventListener('click', e => { if (!e.target.closest('#menu') && (!e.target.closest('#side') || e.target.closest('#nav a'))) openMenu(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('open')) { openMenu(false); $('#menu').focus(); } });
+
 let cur = location.hash.slice(1) || 'Projects';
 async function render() {
   const [page, arg] = cur.split('/');
-  $('#nav').innerHTML = Object.keys(pages).map(p=>`<a class="${p===page?'on':''}" href="#${p}">${p}</a>`).join('');
+  for (const a of document.querySelectorAll('#nav a')) { const on = a.hash === '#'+page; a.classList.toggle('on', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
+  $('#where').textContent = page;
   try { $('#app').innerHTML = await pages[page](arg); } catch (e) {}
 }
 window.onhashchange = () => { cur = location.hash.slice(1) || 'Projects'; render(); };
@@ -289,21 +337,77 @@ document.addEventListener('click', async e => {
   if (d.approve) { await api('POST',`/api/runs/${d.approve}/approve`); await render(); showLog(d.approve); }
   if (d.reject) { await api('POST',`/api/runs/${d.reject}/reject`); render(); }
   if (d.log) showLog(d.log);
+  if (d.closelog) { clearTimeout(logTimer); logRun = {}; const l = $('#log'); l.innerHTML = ''; delete l.dataset.id; }
+  if (d.logend) { const pre = $('#log .box pre'); pre.scrollTop = pre.scrollHeight; }
 });
-let logTimer;
-async function showLog(id) {
+// ---- log of one run ----
+let logTimer, logRun = {};
+const active = s => ['queued','running'].includes(s);
+function logTitle(r) { return r.kind==='build' ? `Build #${r.release}` : r.kind==='deploy' ? `Deploy #${r.release} to ${r.target}` : r.kind==='task' && r.target ? `${r.task} on ${r.target}` : r.task; }
+function took(r) {
+  if (!r.started) return '';
+  const n = Math.max(0, Math.round(((r.finished ? Date.parse(r.finished) : Date.now()) - Date.parse(r.started)) / 1000)), h = Math.floor(n/3600), m = Math.floor(n/60)%60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${n%60}s` : `${n}s`;
+}
+// Builds and deploys announce each step as "==> Building api".
+function stepsHTML(r) {
+  if (!['build','deploy'].includes(r.kind)) return '';
+  const steps = [...r.log.matchAll(/^==> (.+)$/gm)].map(m=>m[1]).filter(x=>!/^Release #/.test(x));
+  return steps.map((x, i) => i < steps.length-1 || r.status==='succeeded' ? `<span><span class="st-succeeded">✓</span> ${esc(x)}</span>` :
+    r.status==='failed' ? `<b class="st-failed">✗ ${esc(x)}</b>` : `<b class="st-running">${esc(x)}…</b>`).join('');
+}
+// Docker ends a failed build with the failing command's output between dashed lines.
+function whyFailed(r) {
+  const lines = r.log.trimEnd().split('\n'), from = lines.findLastIndex(x=>/^ > \[/.test(x));
+  if (from < 0) return lines.filter(x=>x.trim()).slice(-4).join('\n');
+  const len = lines.slice(from).findIndex(x=>/^-{4,}$/.test(x)), block = lines.slice(from, len < 0 ? undefined : from+len);
+  return [block[0], ...block.slice(1).slice(-12), ...(len < 0 ? [] : lines.slice(-1))].join('\n');
+}
+function openLog(el, id) {
+  logRun = {id, page: cur, text: '', follow: true};
+  el.dataset.id = id;
+  el.innerHTML = `<div class="head"><h3></h3><span class="info"></span><button data-closelog="1">Close log</button></div><div class="steps"></div>
+    <div class="why" hidden><b class="st-failed">Why it failed</b><pre></pre></div>
+    <div class="box"><pre tabindex="0" role="region" aria-label="Log"></pre><button class="end" data-logend="1" hidden>↓ Newest lines</button></div>`;
+  const pre = el.querySelector('.box pre');
+  pre.onscroll = () => { logRun.follow = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24; el.querySelector('.end').hidden = logRun.follow; };
+}
+async function showLog(id, polling) {
   clearTimeout(logTimer);
-  const r = await api('GET','/api/runs/'+id); const el = $('#log'); if (!el) return;
-  el.innerHTML = `<h3>Run ${esc(id)} — ${st(r.status)}</h3><pre>${esc(r.log) || '<span class="mut">(no output yet)</span>'}</pre>`;
-  if (['queued','running'].includes(r.status)) logTimer = setTimeout(()=>showLog(id), 1500); else if (cur.startsWith('Projects/')) refreshProject(cur.split('/')[1]); else if (r.status !== 'pending_approval') render().then(()=>{ const l=$('#log'); if(l) l.innerHTML = el.innerHTML; });
+  if (!polling) logRun = {id, page: cur};
+  const mine = () => logRun.id === id && logRun.page === cur;
+  let r;
+  try { r = await api('GET','/api/runs/'+id); }
+  catch (e) { if (e instanceof TypeError && mine()) logTimer = setTimeout(()=>showLog(id, true), 3000); return; } // boxci is unreachable, maybe restarting
+  const el = $('#log'); if (!el || !mine()) return;
+  const opened = el.dataset.id !== id, wasActive = logRun.active;
+  if (opened) openLog(el, id);
+  logRun.active = active(r.status);
+  const q = x => el.querySelector(x), pre = q('.box pre'), failed = r.status === 'failed';
+  q('h3').textContent = logTitle(r);
+  q('.info').innerHTML = `${st(r.status)} <span class="mut">${r.status==='queued' ? 'waiting to start' : took(r)}</span>`;
+  const steps = stepsHTML(r); if (q('.steps').dataset.h !== steps) { q('.steps').innerHTML = steps; q('.steps').dataset.h = steps; }
+  const why = failed ? whyFailed(r) : ''; q('.why').hidden = !why; q('.why pre').textContent = why;
+  // Only add what is new, so scrolling up and selecting text survive.
+  if (!r.log) pre.textContent = '(no output yet)';
+  else if (logRun.text && r.log.startsWith(logRun.text)) pre.append(r.log.slice(logRun.text.length));
+  else pre.textContent = r.log;
+  logRun.text = r.log;
+  if (logRun.follow) pre.scrollTop = pre.scrollHeight;
+  if (opened) el.scrollIntoView({block:'nearest'});
+  if (logRun.active) { logTimer = setTimeout(()=>showLog(id, true), 1500); return; }
+  if (cur.startsWith('Projects/')) refreshProject(cur.split('/')[1]);
+  else if (wasActive) { // redraw the run list around the open log
+    const top = pre.scrollTop; await render(); const l = $('#log'); if (l && mine()) { l.replaceWith(el); pre.scrollTop = top; }
+  }
 }
 function showLogin() {
-  $('#nav').innerHTML = ''; $('#who').textContent = '';
-  $('#app').innerHTML = `<form id="login" style="max-width:520px;margin:60px auto"><label style="flex:1">Admin token<input name="token" type="password" required></label><button class="p">Log in</button></form>`;
+  document.body.classList.remove('in', 'open'); $('#who').textContent = '';
+  $('#app').innerHTML = `<form id="login" style="max-width:520px;margin:60px auto"><div class="logo"><svg aria-hidden="true"><use href="#logo"/></svg>boxci</div><label style="flex:1">Admin token<input name="token" type="password" required></label><button class="p">Log in</button></form>`;
   $('#login').onsubmit = async e => { e.preventDefault(); await api('POST','/api/login', formVals(e.target)); boot(); };
 }
 async function boot() {
-  try { const me = await api('GET','/api/me'); $('#who').innerHTML = `${esc(me.name)} · <a href="#" id="out">log out</a>`;
+  try { const me = await api('GET','/api/me'); document.body.classList.add('in'); $('#who').innerHTML = `${esc(me.name)} · <a href="#" id="out" style="white-space:nowrap">log out</a>`;
     $('#out').onclick = async e => { e.preventDefault(); await api('POST','/api/logout'); showLogin(); }; render(); } catch (e) {}
 }
 boot();
