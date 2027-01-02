@@ -43,6 +43,12 @@ try { setTheme(localStorage.getItem('theme')); } catch (e) {}
   .note { background:var(--card); border:1px solid var(--line); padding:10px; margin-bottom:16px; }
   label.row { flex-direction:row; gap:4px; align-items:center; } details { margin-top:18px; } summary { cursor:pointer; font-weight:600; }
   a { color:var(--acc); } .wrap { overflow-x:auto; }
+  #log { scroll-margin:70px; }
+  #log .head { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; margin:18px 0 8px; } #log h3 { margin:0; } #log .head button { margin-left:auto; }
+  #log .steps { display:flex; flex-wrap:wrap; gap:2px 14px; font-size:13px; margin-bottom:8px; }
+  #log .why { border:1px solid var(--bad); background:var(--card); padding:10px; margin-bottom:8px; } #log .why pre { border:0; padding:0; margin:6px 0 0; max-height:220px; }
+  #log .box { position:relative; } #log .box pre { margin:0; overflow-wrap:anywhere; word-break:normal; } #log .end { position:absolute; right:16px; bottom:12px; }
+  [hidden] { display:none !important; }
   /* Phones: the sidebar slides in over the page. */
   @media (max-width:760px) {
     body.in { padding-left:0; }
@@ -324,13 +330,69 @@ document.addEventListener('click', async e => {
   if (d.approve) { await api('POST',`/api/runs/${d.approve}/approve`); await render(); showLog(d.approve); }
   if (d.reject) { await api('POST',`/api/runs/${d.reject}/reject`); render(); }
   if (d.log) showLog(d.log);
+  if (d.closelog) { clearTimeout(logTimer); logRun = {}; const l = $('#log'); l.innerHTML = ''; delete l.dataset.id; }
+  if (d.logend) { const pre = $('#log .box pre'); pre.scrollTop = pre.scrollHeight; }
 });
-let logTimer;
-async function showLog(id) {
+// ---- log of one run ----
+let logTimer, logRun = {};
+const active = s => ['queued','running'].includes(s);
+function logTitle(r) { return r.kind==='build' ? `Build #${r.release}` : r.kind==='deploy' ? `Deploy #${r.release} to ${r.target}` : r.kind==='task' && r.target ? `${r.task} on ${r.target}` : r.task; }
+function took(r) {
+  if (!r.started) return '';
+  const n = Math.max(0, Math.round(((r.finished ? Date.parse(r.finished) : Date.now()) - Date.parse(r.started)) / 1000)), h = Math.floor(n/3600), m = Math.floor(n/60)%60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${n%60}s` : `${n}s`;
+}
+// Builds and deploys announce each step as "==> Building api".
+function stepsHTML(r) {
+  if (!['build','deploy'].includes(r.kind)) return '';
+  const steps = [...r.log.matchAll(/^==> (.+)$/gm)].map(m=>m[1]).filter(x=>!/^Release #/.test(x));
+  return steps.map((x, i) => i < steps.length-1 || r.status==='succeeded' ? `<span><span class="st-succeeded">✓</span> ${esc(x)}</span>` :
+    r.status==='failed' ? `<b class="st-failed">✗ ${esc(x)}</b>` : `<b class="st-running">${esc(x)}…</b>`).join('');
+}
+// Docker ends a failed build with the failing command's output between dashed lines.
+function whyFailed(r) {
+  const lines = r.log.trimEnd().split('\n'), from = lines.findLastIndex(x=>/^ > \[/.test(x));
+  if (from < 0) return lines.filter(x=>x.trim()).slice(-4).join('\n');
+  const len = lines.slice(from).findIndex(x=>/^-{4,}$/.test(x)), block = lines.slice(from, len < 0 ? undefined : from+len);
+  return [block[0], ...block.slice(1).slice(-12), ...(len < 0 ? [] : lines.slice(-1))].join('\n');
+}
+function openLog(el, id) {
+  logRun = {id, page: cur, text: '', follow: true};
+  el.dataset.id = id;
+  el.innerHTML = `<div class="head"><h3></h3><span class="info"></span><button data-closelog="1">Close log</button></div><div class="steps"></div>
+    <div class="why" hidden><b class="st-failed">Why it failed</b><pre></pre></div>
+    <div class="box"><pre tabindex="0" role="region" aria-label="Log"></pre><button class="end" data-logend="1" hidden>↓ Newest lines</button></div>`;
+  const pre = el.querySelector('.box pre');
+  pre.onscroll = () => { logRun.follow = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24; el.querySelector('.end').hidden = logRun.follow; };
+}
+async function showLog(id, polling) {
   clearTimeout(logTimer);
-  const r = await api('GET','/api/runs/'+id); const el = $('#log'); if (!el) return;
-  el.innerHTML = `<h3>Run ${esc(id)} — ${st(r.status)}</h3><pre>${esc(r.log) || '<span class="mut">(no output yet)</span>'}</pre>`;
-  if (['queued','running'].includes(r.status)) logTimer = setTimeout(()=>showLog(id), 1500); else if (cur.startsWith('Projects/')) refreshProject(cur.split('/')[1]); else if (r.status !== 'pending_approval') render().then(()=>{ const l=$('#log'); if(l) l.innerHTML = el.innerHTML; });
+  if (!polling) logRun = {id, page: cur};
+  const mine = () => logRun.id === id && logRun.page === cur;
+  let r;
+  try { r = await api('GET','/api/runs/'+id); }
+  catch (e) { if (e instanceof TypeError && mine()) logTimer = setTimeout(()=>showLog(id, true), 3000); return; } // boxci is unreachable, maybe restarting
+  const el = $('#log'); if (!el || !mine()) return;
+  const opened = el.dataset.id !== id, wasActive = logRun.active;
+  if (opened) openLog(el, id);
+  logRun.active = active(r.status);
+  const q = x => el.querySelector(x), pre = q('.box pre'), failed = r.status === 'failed';
+  q('h3').textContent = logTitle(r);
+  q('.info').innerHTML = `${st(r.status)} <span class="mut">${r.status==='queued' ? 'waiting to start' : took(r)}</span>`;
+  const steps = stepsHTML(r); if (q('.steps').dataset.h !== steps) { q('.steps').innerHTML = steps; q('.steps').dataset.h = steps; }
+  const why = failed ? whyFailed(r) : ''; q('.why').hidden = !why; q('.why pre').textContent = why;
+  // Only add what is new, so scrolling up and selecting text survive.
+  if (!r.log) pre.textContent = '(no output yet)';
+  else if (logRun.text && r.log.startsWith(logRun.text)) pre.append(r.log.slice(logRun.text.length));
+  else pre.textContent = r.log;
+  logRun.text = r.log;
+  if (logRun.follow) pre.scrollTop = pre.scrollHeight;
+  if (opened) el.scrollIntoView({block:'nearest'});
+  if (logRun.active) { logTimer = setTimeout(()=>showLog(id, true), 1500); return; }
+  if (cur.startsWith('Projects/')) refreshProject(cur.split('/')[1]);
+  else if (wasActive) { // redraw the run list around the open log
+    const top = pre.scrollTop; await render(); const l = $('#log'); if (l && mine()) { l.replaceWith(el); pre.scrollTop = top; }
+  }
 }
 function showLogin() {
   document.body.classList.remove('in', 'open'); $('#who').textContent = '';
